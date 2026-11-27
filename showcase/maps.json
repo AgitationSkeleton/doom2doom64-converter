@@ -1,0 +1,11 @@
+{
+ "first": 40,
+ "groups": [
+  {"id": "doom", "label": "Doom", "iwad": "DOOM.WAD",
+   "maps": [{"map": "E1M1"}, {"map": "E1M4"}, {"map": "E2M2"}, {"map": "E3M3"}, {"map": "E4M2"}]},
+  {"id": "doom2", "label": "Doom II", "iwad": "DOOM2.WAD",
+   "maps": [{"map": "MAP01"}, {"map": "MAP07"}, {"map": "MAP11"}, {"map": "MAP15"}, {"map": "MAP20"}]},
+  {"id": "limewar", "label": "LIMEWAR", "iwad": "DOOM2.WAD", "pwads": ["LIMEWAR.wad"],
+   "maps": [{"map": "MAP01"}, {"map": "MAP03"}, {"map": "MAP05"}]}
+ ]
+}

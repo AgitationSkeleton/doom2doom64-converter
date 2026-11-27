@@ -1,0 +1,12 @@
+# Game data never goes in this repository: bring your own files.
+*.wad
+*.WAD
+*.z64
+*.n64
+*.v64
+*.lmp
+# caches written next to your DOOM64.WAD, outputs
+d64data_cache_*.json
+d64roles_cache_*.json
+out/
+__pycache__/

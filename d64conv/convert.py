@@ -1,0 +1,791 @@
+"""PCMap -> N64Map conversion (geometry, textures, lights, specials, things), then BSP,
+limit checks and automatic fixes."""
+import math
+import re
+
+from . import n64map as N
+from .n64map import N64Map, Thing, Line, Side, Sector, Light
+from . import specials as SP
+from .nodebuild import NodeBuilder, build_blockmap, build_reject
+from . import limits
+from . import acs
+from .roles import MapRoles
+
+
+class _Shim:
+    """PCMap view with the geometry after prefix_geometry (split lines / added sides)."""
+
+    def __init__(self, pc, lines, sides):
+        self.format, self.sectors, self.lines, self.sides = pc.format, pc.sectors, lines, sides
+
+SWITCH_BITS_ONESIDED = N.ML_CHECKFLOORHEIGHT | N.ML_SWITCHX08 | N.ML_SWITCHX02   # switch art in top slot
+SWITCH_BITS_LOWER = N.ML_CHECKFLOORHEIGHT | N.ML_SWITCHX02 | N.ML_SWITCHX04       # switch art in mid slot
+SWITCH_BITS_UPPER = N.ML_SWITCHX08 | N.ML_SWITCHX02 | N.ML_SWITCHX04              # switch art in mid slot
+
+LIQUID_TINT = {"nukage": (0.75, 1.0, 0.7), "water": (0.8, 0.9, 1.0), "lava": (1.0, 0.72, 0.6),
+               "blood": (1.0, 0.75, 0.75), "sludge": (1.0, 0.9, 0.7)}
+
+# masked (transparent colour 0) Doom 64 textures for 2-sided middle textures (grates, bars)
+MASKED_D64 = ["C88", "C500", "C97", "C98"]
+
+# Height of dart projectors above their map spot.  GZDoom fires Thing_Projectile from the spot's
+# z (the floor here); Doom 64's own projectors sit 27-32 units up, so darts fly at body height.
+DART_Z = 32
+
+
+def light_to_level(l):
+    """PC sector light (0-255) -> Doom 64 colour level.  Calibrated against the original
+    maps, whose sector colours sit mostly between 15 and 100 (median ~50)."""
+    l = max(0, min(255, l))
+    return int(round(10 + 118 * (l / 255.0) ** 1.6))
+
+
+class Report:
+    def __init__(self):
+        self.fixes = []
+        self.warnings = []
+        self.dropped_things = {}
+        self.dropped_specials = {}
+        self.approx_specials = {}
+        self.unresolved_textures = {}
+
+    def drop_thing(self, t, why):
+        self.dropped_things[str(t)] = self.dropped_things.get(str(t), {"count": 0, "why": why})
+        self.dropped_things[str(t)]["count"] += 1
+
+    def drop_special(self, s, why):
+        k = str(s)
+        self.dropped_specials.setdefault(k, {"count": 0, "why": why})
+        self.dropped_specials[k]["count"] += 1
+
+    def approx_special(self, s, why):
+        k = str(s)
+        self.approx_specials.setdefault(k, {"count": 0, "why": why})
+        self.approx_specials[k]["count"] += 1
+
+
+class Converter:
+    def __init__(self, d64, texmapper, opts=None):
+        self.d64 = d64
+        self.tm = texmapper
+        self.opts = opts or {}
+
+    # ------------------------------------------------------------------ helpers
+    def tex(self, name, kind, rep, role=None, liquid=None):
+        if not name or name == "-":
+            return 0, {}
+        d64name, info = self.tm.resolve(name, kind, role, liquid)
+        if d64name == "-":
+            return 0, info
+        if info.get("how") in ("default", "image", "pattern", "weak-image"):
+            rep.unresolved_textures[("F:" if kind == "flat" else "") + name] = "%s (%s)" % (d64name, info["how"])
+        try:
+            return self.d64.tex(d64name), info
+        except KeyError:
+            rep.warnings.append("texture map names unknown Doom 64 texture %s for %s" % (d64name, name))
+            return self.d64.tex(self.tm.table["defaults"][kind]), info
+
+    def switch_index(self, info, pcname, special_is_exit):
+        sw = info.get("switch")
+        if sw in (None, "auto"):
+            sw = "SWXSFA" if special_is_exit else "SWXCA"
+        try:
+            return self.d64.tex(sw)
+        except KeyError:
+            return self.d64.tex("SWXCA")
+
+    # ------------------------------------------------------------------ main
+    def convert(self, pc, mapnum, sky, music=None, lumpname=None):
+        rep = Report()
+        m = N64Map(lumpname or "MAP%02d" % mapnum)
+        verts = [list(v) for v in pc.verts]
+        lines = pc.lines
+        sides = pc.sides
+
+        # -------- geometry pre-fixes (operate on PC data copies)
+        verts, lines, sides = self.prefix_geometry(pc, verts, rep)
+        acs_info = acs.parse(pc.scripts) if pc.scripts else None
+        tagcolors = acs_info.sector_colors if acs_info else {}
+        # dart traps (Thing_Projectile): projector groups made while converting the specials
+        self._dart_groups = {}
+        used = [t.tid for t in pc.things] + [l.args[0] for l in pc.lines] + [x.tag for x in pc.sectors]
+        self._dart_next = max([2000] + [u + 1 for u in used])
+        if acs_info is not None and pc.format == "hexen":
+            pc = self.bake_enter_scripts(pc, lines, sides, acs_info, rep)
+        roles = MapRoles(_Shim(pc, lines, sides), self.tm)
+        aligned = 0
+
+        # -------- sectors
+        lights = {}
+
+        def color_index(level, tint=None):
+            if tint is None:
+                return max(0, min(255, level))
+            r = int(min(255, level * tint[0]))
+            g = int(min(255, level * tint[1]))
+            b = int(min(255, level * tint[2]))
+            key = (r, g, b)
+            if key not in lights:
+                lights[key] = len(lights)
+            return 256 + lights[key]
+
+        sky_idx = self.d64.sky_base + (sky - 1)
+        secinfo = []
+        for si, s in enumerate(pc.sectors):
+            fp, finfo = self.tex(s.floorpic, "flat", rep)
+            cp, cinfo = self.tex(s.ceilpic, "flat", rep)
+            flags = 0
+            if cinfo.get("sky"):
+                cp = sky_idx
+            if finfo.get("sky"):
+                fp = sky_idx
+            liquid = finfo.get("liquid")
+            if liquid:
+                flags |= N.MS_LIQUIDFLOOR
+            special, sflags, note = self.sector_special(pc, s, rep)
+            flags |= sflags
+            level = light_to_level(s.light)
+            tint = LIQUID_TINT.get(liquid)
+            if pc.format == "hexen" and s.tag in tagcolors:
+                r, g, b = tagcolors[s.tag]
+                tint = (r / 255.0, g / 255.0, b / 255.0)
+                level = int(level * 1.15)
+            ci = color_index(level, tint)
+            sec = Sector(s.floorh, s.ceilh, fp, cp, [ci] * 5, special, s.tag, flags)
+            m.sectors.append(sec)
+            secinfo.append({"liquid": liquid})
+
+        # -------- sidedefs
+        for sd in sides:
+            m.sides.append(Side(sd.xoff, sd.yoff, 0, 0, 0, sd.sector))
+        side_tex = [None] * len(sides)   # resolved later per line context
+
+        # -------- lines
+        m.vx = [int(round(x * 65536)) for x, y in verts]
+        m.vy = [int(round(y * 65536)) for x, y in verts]
+        macros = []
+        for li, l in enumerate(lines):
+            flags = l.flags & 0x1FF
+            special, tag = self.line_special(pc, l, rep, macros, acs_info)
+            if isinstance(special, tuple):       # line flag effects
+                special, extra = special
+                flags |= extra
+            nl = Line(l.v1, l.v2, flags, special, tag, l.side0, l.side1)
+            two = l.side0 >= 0 and l.side1 >= 0
+            if two:
+                nl.flags |= N.ML_TWOSIDED
+            else:
+                nl.flags &= ~N.ML_TWOSIDED
+            # textures
+            for sidenum, back in ((l.side0, False), (l.side1, True)):
+                if sidenum < 0:
+                    continue
+                sd = sides[sidenum]
+                out = m.sides[sidenum]
+                rtop = roles.role(sidenum, "top")
+                rbot = roles.role(sidenum, "bottom")
+                rmid = roles.role(sidenum, "mid")
+                top, tinfo = self.tex(sd.top, "wall", rep, rtop)
+                bot, binfo = self.tex(sd.bottom, "wall", rep, rbot, roles.side_liquid.get(sidenum))
+                mid, minfo = self.tex(sd.mid, "wall", rep, rmid)
+                if two and sd.mid not in ("", "-") and mid and not minfo.get("switch"):
+                    # 2-sided middle texture: drawn masked (role mid2 picks a transparent grate)
+                    nl.flags |= N.ML_DRAWMASKED
+                same_art = self.tm.match_distance.get(sd.bottom.upper(), 1) <= 0.05 and                     not binfo.get("how", "").startswith(("role", "table:"))
+                if rbot in ("step", "pitedge") and rtop is None and not binfo.get("switch") and not same_art:
+                    # Doom 64 risers show the top rows of their art (yoff 0, lower unpegged):
+                    # that is where its trims/bands are.  PC offsets were for the PC art (often
+                    # 128 tall); BD64 textures that are the identical Doom 64 art keep theirs.
+                    other = l.side1 if sidenum == l.side0 else l.side0
+                    mids = (sd.mid not in ("", "-")) or (other >= 0 and sides[other].mid not in ("", "-"))
+                    if not mids:
+                        if sd.yoff or l.flags & N.ML_DONTPEGBOTTOM:
+                            aligned += 1
+                        m.sides[sidenum].yoff = 0
+                        nl.flags &= ~N.ML_DONTPEGBOTTOM
+                is_exit = (special & 0xFF) in (52, 124)
+                if not back:
+                    if not two and minfo.get("switch"):
+                        out.top = self.switch_index(minfo, sd.mid, is_exit)
+                        out.mid, out.bottom = mid, bot
+                        nl.flags |= SWITCH_BITS_ONESIDED
+                        out.yoff = 0
+                        continue
+                    if two and binfo.get("switch"):
+                        out.top, out.bottom = top, bot
+                        out.mid = self.switch_index(binfo, sd.bottom, is_exit)
+                        nl.flags = (nl.flags | SWITCH_BITS_LOWER) & ~N.ML_DRAWMASKED
+                        out.yoff = 0
+                        continue
+                    if two and tinfo.get("switch"):
+                        out.top, out.bottom = top, bot
+                        out.mid = self.switch_index(tinfo, sd.top, is_exit)
+                        nl.flags = (nl.flags | SWITCH_BITS_UPPER) & ~N.ML_DRAWMASKED
+                        out.yoff = 0
+                        continue
+                out.top, out.bottom, out.mid = top, bot, mid
+            m.lines.append(nl)
+
+        self.fix_one_sided_masks(m, macros, rep)
+        self.fill_untextured(m, sides, macros, rep)
+        if aligned:
+            rep.fixes.append("re-aligned %d step/pit-edge riser(s) to show the Doom 64 trim (yoff 0, "
+                             "lower unpegged)" % aligned)
+        # teleport destinations: Doom 64 matches line tag against the destination thing's tid
+        self.things(pc, m, rep, lines)
+        self.fix_teleports(pc, m, rep)
+        m.macros = macros
+        m.lights = [Light(r, g, b, 255, 0) for (r, g, b), i in sorted(lights.items(), key=lambda kv: kv[1])]
+
+        # -------- BSP + lumps
+        self.build_bsp(m, rep)
+        return m, rep
+
+    # ------------------------------------------------------------------ geometry
+    def prefix_geometry(self, pc, verts, rep):
+        """Split linedefs longer than the seg length limit; centre map if out of int16 range."""
+        lines = [l for l in pc.lines]
+        sides = [s for s in pc.sides]
+        from .pcmap import PCLine, PCSide
+        # remove zero-length lines
+        keep = []
+        for l in lines:
+            if verts[l.v1] == verts[l.v2]:
+                rep.fixes.append("removed zero-length linedef (%d,%d)" % tuple(verts[l.v1]))
+                continue
+            keep.append(l)
+        lines = keep
+        # coordinate range
+        xs = [v[0] for v in verts]
+        ys = [v[1] for v in verts]
+        if xs and (max(xs) > 32000 or min(xs) < -32000 or max(ys) > 32000 or min(ys) < -32000):
+            cx = (max(xs) + min(xs)) // 2
+            cy = (max(ys) + min(ys)) // 2
+            verts = [[x - cx, y - cy] for x, y in verts]
+            for t in pc.things:
+                t.x -= cx
+                t.y -= cy
+            rep.fixes.append("map recentred by (%d,%d) to fit int16 coordinates" % (-cx, -cy))
+        # long lines: Doom 64 stores seg length as (short)(len*16) -> must stay < 2048 units
+        maxlen = limits.MAX_SEG_LENGTH
+        out = []
+        nsplit = 0
+        for l in lines:
+            x1, y1 = verts[l.v1]
+            x2, y2 = verts[l.v2]
+            ln = math.hypot(x2 - x1, y2 - y1)
+            if ln < maxlen:
+                out.append(l)
+                continue
+            parts = int(ln // maxlen) + 1
+            prev = l.v1
+            # duplicate sidedefs per piece so x offsets stay continuous
+            for k in range(1, parts + 1):
+                if k < parts:
+                    nx = int(round(x1 + (x2 - x1) * k / parts))
+                    ny = int(round(y1 + (y2 - y1) * k / parts))
+                    verts.append([nx, ny])
+                    nv = len(verts) - 1
+                else:
+                    nv = l.v2
+                s0, s1 = l.side0, l.side1
+                if k > 1:
+                    px, py = verts[prev]
+                    d0 = int(round(math.hypot(px - x1, py - y1)))
+                    if s0 >= 0:
+                        o = sides[s0]
+                        sides.append(PCSide(o.xoff + d0, o.yoff, o.top, o.bottom, o.mid, o.sector))
+                        s0 = len(sides) - 1
+                if s1 >= 0 and k < parts:
+                    ex, ey = verts[nv]
+                    d1 = int(round(math.hypot(x2 - ex, y2 - ey)))
+                    o = sides[l.side1]
+                    sides.append(PCSide(o.xoff + d1, o.yoff, o.top, o.bottom, o.mid, o.sector))
+                    s1 = len(sides) - 1
+                out.append(PCLine(prev, nv, l.flags, l.special, l.tag, s0, s1, l.args))
+                prev = nv
+            nsplit += 1
+        if nsplit:
+            rep.fixes.append("split %d linedef(s) longer than %d units (seg length limit)" % (nsplit, maxlen))
+        return verts, out, sides
+
+    # ------------------------------------------------------------------ textures
+    def masked_for(self, pcname):
+        n = pcname.upper()
+        if "BAR" in n or "BRN" in n or "VINE" in n:
+            return "C97"
+        if "SPACE" in n or "GRAT" in n:
+            return "C500"
+        return MASKED_D64[0]
+
+    # ------------------------------------------------------------------ sectors
+    def sector_special(self, pc, s, rep):
+        sp = s.special
+        flags = 0
+        if pc.format == "hexen":
+            if sp & 1024:
+                flags |= N.MS_SECRET
+            dmg = sp & 768
+            if dmg == 256:
+                flags |= N.MS_DAMAGEX5
+            elif dmg == 512:
+                flags |= N.MS_DAMAGEX10
+            elif dmg == 768:
+                flags |= N.MS_DAMAGEX20
+            base = sp & 255
+            if 65 <= base <= 81:
+                vs = base - 64
+            elif base == 0:
+                vs = 0
+            else:
+                rep.drop_special("sector %d" % base, "ZDoom sector special without Doom 64 equivalent")
+                vs = 0
+        else:
+            vs = sp & 31 if sp < 32 else sp
+            if sp >= 32:      # Boom generalized bits
+                if sp & 128:
+                    flags |= N.MS_SECRET
+                d = (sp >> 5) & 3
+                flags |= (0, N.MS_DAMAGEX5, N.MS_DAMAGEX10, N.MS_DAMAGEX20)[d]
+                vs = sp & 31
+        if vs not in SP.VANILLA_SECTORS:
+            rep.drop_special("sector %d" % vs, "unknown sector special")
+            return 0, flags, ""
+        d64s, f, note = SP.VANILLA_SECTORS[vs]
+        if "dropped" in note:
+            rep.drop_special("sector %d" % vs, note)
+        elif "approx" in note:
+            rep.approx_special("sector %d" % vs, note)
+        return d64s, flags | f, note
+
+    # ------------------------------------------------------------------ lines
+    def line_special(self, pc, l, rep, macros, acs_info):
+        if pc.format == "hexen":
+            return self.hexen_special(l, rep, macros, acs_info)
+        sp = l.special
+        if sp == 0:
+            return 0, l.tag
+        if sp in SP.VANILLA_LINE_FLAGS:
+            fl = {"scrollleft": N.ML_SCROLLLEFT, "scrollright": N.ML_SCROLLRIGHT}[SP.VANILLA_LINE_FLAGS[sp]]
+            return (0, fl), l.tag
+        if sp in SP.VANILLA_LINES:
+            act, bits, note = SP.VANILLA_LINES[sp]
+            if "approx" in note:
+                rep.approx_special("line %d" % sp, note)
+            tag = l.tag
+            if act == 124:
+                tag = self.opts.get("secret_target", 0)
+            return act | bits, tag
+        rep.drop_special("line %d" % sp, SP.VANILLA_DROPPED.get(sp, "no Doom 64 equivalent / Boom generalized"))
+        return 0, l.tag
+
+    def hexen_special(self, l, rep, macros, acs_info):
+        sp = l.special
+        a = l.args
+        if sp == 0:
+            return 0, 0
+        spac = (l.flags >> 10) & 7
+        rep_ = SP.HEXEN_REPEAT & l.flags
+        trig = {SP.SPAC_CROSS: N.MLU_CROSS, SP.SPAC_USE: N.MLU_USE, SP.SPAC_MCROSS: N.MLU_CROSS,
+                SP.SPAC_IMPACT: N.MLU_SHOOT, SP.SPAC_PUSH: N.MLU_USE, SP.SPAC_PCROSS: N.MLU_CROSS}.get(spac, N.MLU_USE)
+        bits = trig | (N.MLU_REPEAT if rep_ else 0)
+        fast = a[1] >= 64 if len(a) > 1 else False
+        if sp in (100, 101, 102, 103):
+            fl = {100: N.ML_SCROLLLEFT, 101: N.ML_SCROLLRIGHT, 102: N.ML_SCROLLUP, 103: N.ML_SCROLLDOWN}[sp]
+            return (0, fl), 0
+        if sp == 12 or sp == 13:      # Door_Raise / Door_LockedRaise
+            key = SP.HEXEN_LOCKS.get(a[3], 0) if sp == 13 else 0
+            if key and self.opts.get("dm_only"):
+                # keys never spawn in deathmatch (MF_NOTDMATCH): a locked door would never open
+                rep.approx_special("hexen 13 (lock %d)" % a[3], "key lock dropped (deathmatch-only set: "
+                                   "keys do not spawn in deathmatch)")
+                key = 0
+            if a[0] == 0:
+                return (117 if fast else 1) | N.MLU_USE | N.MLU_REPEAT | key, 0
+            return (108 if fast else 4) | bits | key, a[0]
+        if sp == 11:                  # Door_Open
+            if a[0] == 0:
+                return (118 if fast else 31) | N.MLU_USE | (N.MLU_REPEAT if rep_ else 0), 0
+            return (109 if fast else 2) | bits, a[0]
+        if sp == 10:
+            return (110 if fast else 3) | bits, a[0]
+        byvalue = {20: "floor_lowerbyvalue", 23: "floor_raisebyvalue", 40: "ceiling_lowerbyvalue",
+                   41: "ceiling_raisebyvalue", 65: "plat_upbyvalue", 63: "plat_downbyvalue"}
+        if sp in byvalue:
+            # exact height through a Doom 64 macro: set the global integer (204), run a custom mover
+            act, fastact, hi, mul, sign = acs.BYVALUE[byvalue[sp]]
+            h = a[hi] * mul * sign
+            ent = [(10, h, 204), (10, a[0], fastact if a[1] >= 64 else act)]
+            return self.macro_or_special(ent, bits, macros)
+        simple = {21: 38, 22: (19, "lower to nearest approximated"),
+                  25: 119, 24: (5, "raise to highest approximated"),
+                  28: 56, 44: 57, 61: 54, 60: 53, 207: 53, 217: 8,
+                  196: (25, "crush-and-raise variant approximated"),
+                  62: 10, 206: 10, 64: 122}
+        if sp in simple:
+            v = simple[sp]
+            if isinstance(v, tuple):
+                rep.approx_special("hexen %d" % sp, v[1])
+                v = v[0]
+            if v == 10 and fast:
+                v = 121
+            return v | bits, a[0]
+        if sp in (70, 71):            # Teleport(tid, tag)
+            tid = a[0]
+            if tid == 0:
+                tid = 1000 + a[1]     # resolved in fix_teleports via sector tag
+                self._pending_tele = getattr(self, "_pending_tele", {})
+                self._pending_tele[tid] = a[1]
+            return 39 | bits, tid
+        if sp in (243, 74, 75):
+            return 52 | bits, 0
+        if sp == 244:
+            return 124 | bits, self.opts.get("secret_target", 0)
+        if sp == 80 and acs_info is not None:    # ACS_Execute(script, map, ...)
+            ent, notes = acs_info.script_macro(a[0], dart=self.dart_group)
+            if ent:
+                for n in notes:
+                    rep.approx_special("hexen 80 (ACS script %d)" % a[0], n)
+                return self.macro_or_special(ent, bits, macros)
+            rep.drop_special("hexen 80 (ACS script %d)" % a[0],
+                             "script not convertible to a Doom 64 macro (%s)" % notes)
+            return 0, 0
+        names = {9: "Line_Horizon", 121: "Line_SetIdentification", 181: "Plane_Align (slopes unsupported)",
+                 160: "Sector_Set3DFloor (3D floors unsupported)", 208: "TranslucentLine",
+                 135: "Thing_Spawn", 237: "ChangeCamera", 242: "unsupported"}
+        rep.drop_special("hexen %d" % sp, names.get(sp, "no Doom 64 equivalent"))
+        return 0, 0
+
+    @staticmethod
+    def moving_sectors(m, macros):
+        """Sectors some line special or macro moves (by tag)."""
+        tags = {l.tag for l in m.lines if l.special and l.tag}
+        for mac in macros:
+            tags.update(e[1] for e in mac if e[2] not in (202, 203, 204))
+        return {i for i, x in enumerate(m.sectors) if x.tag and x.tag in tags}
+
+    def fix_one_sided_masks(self, m, macros, rep):
+        """A 2-sided middle texture on only one side.  GZDoom draws it from that side only; Doom 64
+        sets ML_DRAWMASKED per line and draws each seg's own middle, so the bare side shows the '?'
+        texture.  A dart-trap slot on BD64's Simple Death does this: its mouth has a wall picture on
+        the closet side, and the player looks at the bare side.
+        If the bare side can be seen: drop the middle when its own side cannot be seen (it faces a
+        closet no player fits in), else give both sides the texture."""
+        moving = self.moving_sectors(m, macros)
+
+        def roomy(si):
+            x = m.sectors[si]
+            return x.ceilh - x.floorh >= 56 or si in moving
+
+        links = {}
+        for l in m.lines:
+            if l.side0 >= 0 and l.side1 >= 0:
+                s0, s1 = m.sides[l.side0].sector, m.sides[l.side1].sector
+                links.setdefault(s0, []).append((l, s1))
+                links.setdefault(s1, []).append((l, s0))
+
+        def seen(si, line):
+            """A side is seen from its own sector or through it from a neighbour a player fits in."""
+            return roomy(si) or any(roomy(o) for l2, o in links.get(si, ()) if l2 is not line)
+
+        dropped = copied = 0
+        for l in m.lines:
+            if not (l.flags & N.ML_DRAWMASKED) or l.side0 < 0 or l.side1 < 0:
+                continue
+            a, b = m.sides[l.side0], m.sides[l.side1]
+            if bool(a.mid) == bool(b.mid):
+                continue
+            has, bare = (a, b) if a.mid else (b, a)
+            if not seen(bare.sector, l):
+                continue              # nobody sees the bare side
+            if not seen(has.sector, l):
+                has.mid = 0
+                l.flags &= ~N.ML_DRAWMASKED
+                dropped += 1
+            else:
+                bare.mid = has.mid
+                bare.yoff = has.yoff
+                copied += 1
+        if dropped or copied:
+            rep.fixes.append("2-sided middle on one side only: %d dropped (faces a closet no player fits "
+                             "in), %d copied to the bare side (Doom 64 would draw '?')" % (dropped, copied))
+
+    def fill_untextured(self, m, sides, macros, rep):
+        """Wall parts the source left empty ('-') that Doom 64 would draw: one-sided middles,
+        uppers (back ceiling lower and not sky) and lowers (back floor higher).  GZDoom hides some
+        of these (dart-trap closets behind see-through slots, sky hacks, HOM nobody sees); Doom 64
+        draws its '?' texture there.  Fill them from the side's own parts, else the sector's most
+        used wall, else the neighbouring sectors'.  Parts next to a sector that a special or macro
+        moves are filled too, since they show once it moves."""
+        from collections import Counter
+        sky = self.d64.sky_base
+        bad = {self.d64.index.get(n) for n in ("BLANK", "?")}
+        sw = lambda t: self.d64.is_switch(t) or t in bad
+        moving = self.moving_sectors(m, macros)
+        per_sec = {}
+        nbr = {}
+        for l in m.lines:
+            two = l.side0 >= 0 and l.side1 >= 0
+            for sn, on in ((l.side0, l.side1), (l.side1, l.side0)):
+                if sn < 0:
+                    continue
+                out = m.sides[sn]
+                c = per_sec.setdefault(out.sector, Counter())
+                for t in ((out.top, out.bottom) if two else (out.mid, out.top, out.bottom)):
+                    if t and not sw(t) and t < sky:
+                        c[t] += 1
+                if on >= 0:
+                    nbr.setdefault(out.sector, set()).add(m.sides[on].sector)
+        filled = Counter()
+        for l in m.lines:
+            two = l.side0 >= 0 and l.side1 >= 0
+            for sn, on in ((l.side0, l.side1), (l.side1, l.side0)):
+                if sn < 0:
+                    continue
+                out, sd = m.sides[sn], sides[sn]
+                parts = ("top", "bottom") if two else ("mid",)
+                fs = m.sectors[out.sector]
+                bs = m.sectors[m.sides[on].sector] if on >= 0 else None
+                mov = out.sector in moving or (on >= 0 and m.sides[on].sector in moving)
+                if fs.ceilh <= fs.floorh and not mov:
+                    continue              # inside a closed, static sector: never seen
+                for part in parts:
+                    if getattr(out, part) or getattr(sd, part) not in ("", "-"):
+                        continue
+                    if part == "top" and (bs.ceilpic >= sky or (bs.ceilh >= fs.ceilh and not mov)):
+                        continue          # no upper below a sky ceiling / never visible
+                    if part == "bottom" and bs.floorh <= fs.floorh and not mov:
+                        continue
+                    pick = None
+                    for t in (out.top, out.bottom, out.mid):
+                        if t and not sw(t) and t < sky and not (two and t == out.mid):
+                            pick = t
+                            break
+                    if pick is None and per_sec.get(out.sector):
+                        pick = per_sec[out.sector].most_common(1)[0][0]
+                    if pick is None:
+                        c = Counter()
+                        for n in nbr.get(out.sector, ()):
+                            c.update(per_sec.get(n, {}))
+                        if c:
+                            pick = c.most_common(1)[0][0]
+                    if pick is None and on >= 0:
+                        o = m.sides[on]
+                        pick = next((t for t in (o.top, o.bottom, o.mid) if t and not sw(t) and t < sky), None)
+                    if pick is None:
+                        pick = self.d64.tex(self.tm.table["defaults"]["wall"])
+                    setattr(out, part, pick)
+                    filled[(part, self.d64.textures[pick])] += 1
+        if filled:
+            rep.fixes.append("filled %d untextured wall part(s) Doom 64 would draw as '?': %s" % (
+                sum(filled.values()), ", ".join("%s->%s x%d" % (k[0], k[1], v) for k, v in filled.most_common())))
+
+    def macro_or_special(self, ent, bits, macros):
+        """ent: [(batch, tag, special)].  A single plain action stays a line special (no macro:
+        Doom 64 runs only one macro at a time); anything else becomes a MACRO."""
+        if len(ent) == 1 and ent[0][2] not in (203, 204):
+            return ent[0][2] | bits, ent[0][1]
+        # Lines may share a macro only when they all repeat: a one-shot line disables its macro
+        # (P_SuspendMacro sets its id to 0) for every line that uses it.
+        reuse = getattr(self, "_repeat_macros", None)
+        if reuse is None or reuse[0] is not macros:
+            reuse = self._repeat_macros = (macros, {})
+        key = tuple(ent)
+        if bits & N.MLU_REPEAT and key in reuse[1]:
+            return (256 + reuse[1][key]) | bits, 0
+        macros.append(list(ent) + [(0, 0, 0)])
+        if bits & N.MLU_REPEAT:
+            reuse[1][key] = len(macros) - 1
+        return (256 + len(macros) - 1) | bits, 0
+
+    def dart_group(self, pairs):
+        """[(spot_tid, byte_angle)] fired together -> tid of Doom 64 dart projectors (2050)."""
+        key = tuple(sorted(set(pairs)))
+        if key not in self._dart_groups:
+            self._dart_groups[key] = self._dart_next
+            self._dart_next += 1
+        return self._dart_groups[key]
+
+    # ------------------------------------------------------------------ enter scripts
+    def bake_enter_scripts(self, pc, lines, sides, acs_info, rep):
+        """Apply what the map's "enter" scripts do at map start to the sectors (Doom 64 has no
+        map-start trigger).  In the BD64 deathmatch maps these open the arena: their monster-wave
+        waits are already satisfied in deathmatch, where no waves spawn."""
+        import copy
+        nb = {}
+        for l in lines:
+            if l.side0 >= 0 and l.side1 >= 0:
+                a, b = sides[l.side0].sector, sides[l.side1].sector
+                if a != b:
+                    nb.setdefault(a, set()).add(b)
+                    nb.setdefault(b, set()).add(a)
+        secs = None
+        for n in acs_info.enter_scripts():
+            st, notes = acs_info.steps(n, keep=("light_strobe", "light_strobedoom"))
+            if st is None:
+                rep.warnings.append("enter script %d not baked (%s)" % (n, notes))
+                continue
+            for s in st:
+                if s[0] != "call" or not s[2]:
+                    continue
+                _, fn, v = s
+                if secs is None:
+                    secs = [copy.copy(x) for x in pc.sectors]
+                tagged = [i for i, x in enumerate(secs) if v[0] and x.tag == v[0]]
+                done = True
+                for i in tagged:
+                    x = secs[i]
+                    nf = [secs[j].floorh for j in nb.get(i, ())]
+                    nc = [secs[j].ceilh for j in nb.get(i, ())]
+                    if fn == "floor_lowertolowest":
+                        x.floorh = min([x.floorh] + nf)
+                    elif fn == "floor_lowertonearest":
+                        x.floorh = max([f for f in nf if f < x.floorh] or [x.floorh])
+                    elif fn == "floor_raisetonearest":
+                        x.floorh = min([f for f in nf if f > x.floorh] or [x.floorh])
+                    elif fn in ("floor_raisebyvalue", "floor_lowerbyvalue") and len(v) > 2:
+                        x.floorh += v[2] if fn == "floor_raisebyvalue" else -v[2]
+                    elif fn in ("ceiling_raisebyvalue", "ceiling_lowerbyvalue") and len(v) > 2:
+                        x.ceilh += v[2] if fn == "ceiling_raisebyvalue" else -v[2]
+                    elif fn == "door_open":
+                        x.ceilh = max(x.ceilh, min(nc or [x.ceilh]) - 4)
+                    elif fn == "door_close":
+                        x.ceilh = x.floorh
+                    elif fn in ("light_strobe", "light_strobedoom"):
+                        x.special = (x.special & ~255) | (64 + 2)     # Doom "strobe fast"
+                    else:
+                        done = False
+                if not tagged:
+                    continue
+                if done:
+                    rep.fixes.append("enter script %d: %s(%s) applied at map start (%d sector(s))" % (
+                        n, fn, ", ".join(map(str, v)), len(tagged)))
+                else:
+                    rep.warnings.append("enter script %d: %s not baked" % (n, fn))
+            for note in notes:
+                rep.approx_special("enter script %d" % n, note)
+        if secs is None:
+            return pc
+        pc2 = copy.copy(pc)
+        pc2.sectors = secs
+        return pc2
+
+    # ------------------------------------------------------------------ things
+    def things(self, pc, m, rep, lines):
+        # dart projectors: one Doom 64 MT_DEST_PROJECTILE (2050) per map spot and group, facing the
+        # Thing_Projectile angle (Doom 64 darts fly along the projector's angle)
+        groups = getattr(self, "_dart_groups", {})
+        if groups:
+            spots = {}
+            for t in pc.things:
+                if t.tid:
+                    spots.setdefault(t.tid, []).append(t)
+            for key, gtid in sorted(groups.items(), key=lambda kv: kv[1]):
+                n = 0
+                for tid, ang in key:
+                    for t in spots.get(tid, []):
+                        a = int(round(ang * 360 / 256.0)) % 360
+                        m.things.append(Thing(t.x, t.y, max(t.z, 0) + DART_Z, a - a % 45, 2050, 7, gtid))
+                        n += 1
+                rep.fixes.append("dart trap tid %d: %d projector(s) from map spots %s" % (
+                    gtid, n, ", ".join("%d@%d" % p for p in key)))
+        for t in pc.things:
+            ty = t.type
+            d = SP.THINGS.get(ty)
+            if d is None:
+                why = SP.THINGS_DROPPED.get(ty) or (SP.ZDOOM_HELPERS.get(ty) if pc.format == "hexen" else None)
+                rep.drop_thing(ty, why or "no Doom 64 equivalent")
+                continue
+            if pc.format == "hexen":
+                opt = t.flags & 0xF
+                single, coop, dm = t.flags & 0x100, t.flags & 0x200, t.flags & 0x400
+                if not single and (coop or dm):
+                    opt |= N.MTF_MULTI
+                if not dm and (single or coop):
+                    opt |= N.MTF_NODEATHMATCH
+                if not coop and single:
+                    opt |= N.MTF_NONETGAME
+                tid = t.tid
+                z = t.z
+            else:
+                opt = t.flags & 0x1F
+                tid = 0
+                z = 0
+            if ty in (1, 2, 3, 4, 11):
+                opt |= 7          # starts appear on all skills
+            m.things.append(Thing(t.x, t.y, z, t.angle, d, opt, tid))
+
+    def fix_teleports(self, pc, m, rep):
+        # map sector tag -> destination things in sectors with that tag
+        from .geom import point_in_sector_finder
+        find = point_in_sector_finder(m)
+        dests = [t for t in m.things if t.type == 14]
+        pending = getattr(self, "_pending_tele", {})
+        bytag = {}
+        for t in dests:
+            sec = find(t.x, t.y)
+            if sec is not None:
+                bytag.setdefault(m.sectors[sec].tag, []).append(t)
+        if pc.format == "hexen":
+            for tid, stag in pending.items():
+                for t in bytag.get(stag, []):
+                    if t.tid == 0:
+                        t.tid = tid
+            self._pending_tele = {}
+            return
+        used = set()
+        for l in m.lines:
+            if (l.special & 0xFF) in (39, 125) and l.tag:
+                ds = bytag.get(l.tag, [])
+                if not ds:
+                    rep.warnings.append("teleport line tag %d has no destination" % l.tag)
+                for t in ds:
+                    t.tid = l.tag
+                    used.add(l.tag)
+
+    # ------------------------------------------------------------------ BSP
+    def build_bsp(self, m, rep, split_weight=None):
+        verts = [(x / 65536.0, y / 65536.0) for x, y in zip(m.vx, m.vy)]
+        nb = NodeBuilder(verts, m.lines, m.sides, rep.warnings)
+        if split_weight:
+            nb.split_cost = split_weight
+        nb.run()
+        if nb.unmatched:
+            rep.warnings.append("%d segs could not be placed on their leaf polygon" % nb.unmatched)
+        m.vx = [int(round(x * 65536)) for x in nb.vxf]
+        m.vy = [int(round(y * 65536)) for y in nb.vyf]
+        m.segs = [N.Seg(*s) for s in nb.out_segs]
+        m.ssectors = list(nb.out_ss)
+        m.leafs = nb.out_leafs
+        m.nodes = []
+        for (px, py, dx, dy, bbf, bbb, cf, cb) in nb.out_nodes:
+            m.nodes.append(N.Node(px, py, dx, dy, [list(bbf), list(bbb)], [cf, cb]))
+        bm, _ = build_blockmap(nb.vxf, nb.vyf, m.lines)
+        m.blockmap = bm
+        m.reject = build_reject(len(m.sectors))
+        prune_vertices(m)
+
+
+def prune_vertices(m):
+    used = set()
+    for l in m.lines:
+        used.add(l.v1)
+        used.add(l.v2)
+    for s in m.segs:
+        used.add(s.v1)
+        used.add(s.v2)
+    for lf in m.leafs:
+        for v, _ in lf:
+            used.add(v)
+    remap = {}
+    nx, ny = [], []
+    for i in sorted(used):
+        remap[i] = len(nx)
+        nx.append(m.vx[i])
+        ny.append(m.vy[i])
+    m.vx, m.vy = nx, ny
+    for l in m.lines:
+        l.v1, l.v2 = remap[l.v1], remap[l.v2]
+    for s in m.segs:
+        s.v1, s.v2 = remap[s.v1], remap[s.v2]
+    m.leafs = [[(remap[v], s) for v, s in lf] for lf in m.leafs]
