@@ -125,7 +125,19 @@ def fix_vertical(m, macros=None, sky_base=None):
                     entered = True
                     break
             if entered and D64_HEIGHT - h <= MAX_RAISE:
+                delta = s.floorh + D64_HEIGHT - s.ceilh
                 done.append((si, s.ceilh, s.floorh + D64_HEIGHT, "sector %d units tall" % h))
+                # a block hanging inside one other sector (an exit sign, a beam): that sector's ceiling goes up by
+                # the same amount, so the wall strip between them (the sign) keeps its height
+                around = {o for _, o in nb.get(si, ())}
+                one_sided = any(l.side1 < 0 and m.sides[l.side0].sector == si for l in m.lines)
+                if len(around) == 1 and not one_sided:
+                    t_i = next(iter(around))
+                    t = m.sectors[t_i]
+                    if t_i not in moving and t.ceilh > s.ceilh:
+                        done.append((t_i, t.ceilh, t.ceilh + delta,
+                                     "around hanging sector %d, keeping its wall strip" % si))
+                        t.ceilh += delta
                 s.ceilh = s.floorh + D64_HEIGHT
                 changed = True
         # 2. two-sided openings between sectors that are each tall enough
