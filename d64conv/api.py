@@ -15,6 +15,7 @@ from .pcmap import PCMap, find_maps
 from .pctex import PCTextureSource
 from .convert import Converter
 from .validate import validate
+from .spawncheck import fix_starts, describe as describe_fix
 from . import images
 from . import limits
 
@@ -122,6 +123,10 @@ def convert_maps(d64, wads, maps=None, first=1, outdir=None, preview=False, sky=
             if len(m.things) != n0:
                 rep.fixes.append("dropped %d coop/deathmatch start(s): stock Doom 64 has one player "
                                  "(--keep-mp-starts keeps them for a multiplayer engine)" % (n0 - len(m.things)))
+        # every remaining start must fit the 19-unit Doom 64 player box (PC Doom tests 16)
+        sfix = fix_starts(m, "MAP%02d" % num)
+        for r in sfix:
+            (rep.fixes if r["action"] != "unfixed" else rep.warnings).append("start " + describe_fix(r))
         auto = autofix(m, rep, conv, d64)
         v = validate(m, len(d64.textures))
         vi = limits.visibility_estimate(m)
@@ -141,6 +146,7 @@ def convert_maps(d64, wads, maps=None, first=1, outdir=None, preview=False, sky=
             "approximated_specials": rep.approx_specials,
             "textures_guessed": rep.unresolved_textures,
             "starts_added": added["added"] if added else [],
+            "starts_fixed": sfix,
         }
         if outdir:
             with open(os.path.join(outdir, "MAP%02d.lmp" % num), "wb") as f:
@@ -154,6 +160,8 @@ def convert_maps(d64, wads, maps=None, first=1, outdir=None, preview=False, sky=
         log("  %-6s -> MAP%02d %-28s %6d B  %4d lines %4d subsectors  errors=%d warnings=%d  %.1fs" % (
             name, num, '"%s"' % entry["name"], len(lump.data), len(m.lines), len(m.ssectors),
             len(entry["errors"]), len(entry["warnings"]), time.time() - t0))
+        for r in sfix:
+            log("           start " + describe_fix(r))
         entry["_map"] = m
         entry["_lump"] = lump
         out.append(entry)

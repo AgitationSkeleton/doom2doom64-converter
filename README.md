@@ -44,7 +44,7 @@ textures, so custom textures can be matched by image).
 | `list --iwad I [--pwad P ...]` | Lists the maps in the source WADs (and MAPINFO names if any). |
 | `convert --d64 W --iwad I [--pwad P] --out DIR` | Writes `MAPnn.lmp` (compressed lumps), `report.json` and, with `--preview`, top-down PNGs. |
 | `build --d64 W --iwad I [--pwad P] --out NEW.WAD` | Writes a copy of `DOOM64.WAD` with the maps replacing (or added after) the existing `MAPnn`. |
-| `validate --wad NEW.WAD` | Structural and engine-limit checks of every `MAPnn` in an N64 WAD. |
+| `validate --wad NEW.WAD` | Structural and engine-limit checks of every `MAPnn` in an N64 WAD, including the player start fit check. |
 
 Options for `convert` / `build`:
 
@@ -155,6 +155,35 @@ scripts are applied per tag.
 - Decorations map to Doom 64 props; barrels → 1001. Keen and the boss brain/shooter/target are dropped.
 - Coop/deathmatch starts are dropped unless `--keep-mp-starts` (see above).
 
+### Player starts that do not fit
+
+A player spawned where its collision box does not fit cannot move until it is killed: every move
+starts from a box that already fails the engine's `PM_CheckPosition`. PC Doom tests a 16-unit radius
+and the Doom 64 player is 19 units, so a start that is fine on the PC can trap the player on the N64.
+Example: Doom II MAP03 player 1 at (1936,3488). After the starts are placed, `spawncheck.py` checks
+every player 1-4 and deathmatch start:
+
+- It repeats the engine test in 16.16 fixed point: box radius 19, height 64 (`MT_PLAYER`), step 24,
+  spawn z = floor of the sector under the centre. Lines crossing the box (`PM_BoxCrossLine`) block when
+  one-sided, `ML_BLOCKING` or a closed door; otherwise they narrow the opening (`PIT_CheckLine`), so a
+  start next to a ledge more than 24 units higher or under a 56-unit opening fails. Solid props that
+  are not shootable block too (shootable things are telefragged at spawn).
+- A start that fails is **moved** to the nearest integer spot within 64 units (256 for player 1) where
+  the box fits with a 1-unit margin, on the same floor, not onto a damaging floor, and reachable in a
+  straight walk. The angle is kept.
+- If there is none, a coop start (2-4) or a deathmatch start is **dropped**, as long as 4 deathmatch
+  starts remain (the engine puts missing coop players beside player 1). Otherwise it stays and is
+  logged as a warning.
+- Starts that fit are never touched. Every move or drop is listed in the map's `fixes` and
+  `starts_fixed` in `report.json`; `validate` reports a start that does not fit as an error.
+
+On the IWADs converted with `--add-mp-starts`, 23 of the starts do not fit; after the fix all of them
+do. Doom: E1M2 (six deathmatch starts: five touch walls, one under a 56-unit opening is dropped),
+E1M4 and E3M3 (deathmatch starts under 56-unit openings, dropped), E1M5 and E1M7 (deathmatch, walls),
+E1M8 (deathmatch, closed doors), E3M7 (coop 3 and 4). Doom II: MAP03 (player 1, coop 3 and 4), MAP11
+(deathmatch, wall), MAP24 (deathmatch next to a 64-unit ledge), MAP26 (deathmatch, closed door).
+The moves are 4-11 units. The 33 original Doom 64 maps pass unchanged.
+
 ## Engine limits (DOOM64-RE) and what the converter does
 
 | limit | source | handling |
@@ -178,7 +207,8 @@ so the budget is 300.
 ## Output report
 
 `report.json` has one entry per map: sizes, counts, visibility estimate, every fix applied, warnings,
-dropped things and specials, approximations, and textures that were guessed by image match.
+dropped things and specials, approximations, textures that were guessed by image match, and the
+player starts that were added (`starts_added`) or moved/dropped because they did not fit (`starts_fixed`).
 
 ## Limitations
 
@@ -190,6 +220,9 @@ dropped things and specials, approximations, and textures that were guessed by i
 - A switch overlay is always centred on its line (Doom 64 has no horizontal switch offset), so a
   button off-centre on a long line moves to the middle.
 - REJECT is all-visible. The visibility estimate is a heuristic.
+- The start fit check covers what is there at spawn: geometry, closed doors and solid props. It does
+  not check that the start is somewhere useful (a moved start can still face a wall), and a door or
+  lift that later closes on the start is not considered.
 - Light-change specials, donut, raise-ceiling-to-highest, slopes, 3D floors and complex scripts are dropped.
 
 ## Files

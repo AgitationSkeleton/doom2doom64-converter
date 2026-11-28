@@ -171,6 +171,11 @@ def validate(m, numtextures=None, sky_base=None):
         sp = l.special & 0x1FF
         if sp >= 256 and sp - 256 >= len(m.macros):
             E.append("line %d references missing macro" % i)
+    # ---- player / deathmatch starts: the player box must fit (engine collision rules)
+    if m.ssectors and m.things:
+        from .spawncheck import bad_starts
+        for _i, t, why in bad_starts(m):
+            E.append("start type %d at (%d,%d) does not fit: %s" % (t.type, t.x, t.y, why))
     return {"errors": E, "warnings": W,
             "stats": {"vertexes": nv, "lines": nl, "sides": ns, "sectors": nsec, "segs": nseg,
                       "subsectors": nss, "nodes": len(m.nodes), "things": len(m.things),
