@@ -176,6 +176,12 @@ def validate(m, numtextures=None, sky_base=None):
         from .spawncheck import bad_starts
         for _i, t, why in bad_starts(m):
             E.append("start type %d at (%d,%d) does not fit: %s" % (t.type, t.x, t.y, why))
+        # deathmatch starts should be in the main arena (largest strongly connected area), reach.py.
+        # A warning, not an error: the source map's own starts are kept as the author placed them.
+        if any(t.type == 11 for t in m.things):
+            from .reach import bad_dm_starts
+            for t, why in bad_dm_starts(m):
+                W.append("deathmatch start at (%d,%d): %s" % (t.x, t.y, why))
     return {"errors": E, "warnings": W,
             "stats": {"vertexes": nv, "lines": nl, "sides": ns, "sectors": nsec, "segs": nseg,
                       "subsectors": nss, "nodes": len(m.nodes), "things": len(m.things),

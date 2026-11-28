@@ -28,6 +28,30 @@ LIQUID_TINT = {"nukage": (0.75, 1.0, 0.7), "water": (0.8, 0.9, 1.0), "lava": (1.
 # masked (transparent colour 0) Doom 64 textures for 2-sided middle textures (grates, bars)
 MASKED_D64 = ["C88", "C500", "C97", "C98"]
 
+# Doom 64 eye height (p_local.h VIEWHEIGHT) and how far above it a low sky ceiling must be before
+# the sky behind it is safe to show (see fix_low_sky)
+VIEWHEIGHT = 56
+SKY_EYE_MARGIN = 32
+SKY_VIEW_RANGE = 2048
+# lines below the horizon the sky backdrop covers, per Doom 64 sky (R_SetupSky; None = whole view)
+SKY_BAND_BELOW = {1: 0, 2: 0, 3: 50, 4: 0, 5: 0, 6: 8, 7: None, 8: None, 9: 0, 10: 50, 11: 50}
+
+_PC_TABLE = None
+
+
+def pc_table():
+    """Optional data/pc_textures.json (texture sizes and switch button boxes), for a run without the
+    source art.  This program always reads the art from your IWAD, so the table is normally absent."""
+    global _PC_TABLE
+    if _PC_TABLE is None:
+        import json
+        import os
+        from .texmap import DATA_DIR
+        p = os.path.join(DATA_DIR, "pc_textures.json")
+        _PC_TABLE = json.load(open(p)) if os.path.exists(p) else {"sizes": {}, "buttons": {}}
+    return _PC_TABLE
+
+
 # Height of dart projectors above their map spot.  GZDoom fires Thing_Projectile from the spot's
 # z (the floor here); Doom 64's own projectors sit 27-32 units up, so darts fly at body height.
 DART_Z = 32
@@ -120,6 +144,36 @@ class Converter:
             cache[name] = img
         return cache[name]
 
+    def _pc_height(self, name):
+        """Height of a PC wall texture: the source's own art, else the IWAD size table."""
+        if not name or name == "-":
+            return None
+        img = self._pc_image(name)
+        if img is not None:
+            return img[1]
+        wh = pc_table()["sizes"].get(name.upper())
+        return wh[1] if wh else None
+
+    def _table_switch_images(self, name):
+        """(img, alt) stand-ins for an IWAD switch texture the source has no art for: blank
+        images of the texture's size whose only difference is the button box from the table."""
+        cache = self.__dict__.setdefault("_tsw", {})
+        key = name.upper()
+        if key not in cache:
+            t = pc_table()
+            wh, box = t["sizes"].get(key), t["buttons"].get(key)
+            r = None
+            if wh and box:
+                W, H = wh
+                a = [(0, 0, 0)] * (W * H)
+                b = list(a)
+                for v in range(box[2], box[3] + 1):
+                    for u in range(box[0], box[1] + 1):
+                        b[v * W + u] = (255, 255, 255)
+                r = ((W, H, a), (W, H, b))
+            cache[key] = r
+        return cache[key]
+
     def _swx_arrays(self):
         """Doom 64 switch textures as brightness-normalised 32x32 RGB arrays, by texture index."""
         if getattr(self, "_swx_cache", None) is None:
@@ -184,6 +238,13 @@ class Converter:
         alt = None
         if pcname[:3] in ("SW1", "SW2"):
             alt = self._pc_image(pcname[:2] + ("2" if pcname[2] == "1" else "1") + pcname[3:])
+        synthetic = False
+        if img is None or alt is None:
+            # no art in the source (IWAD textures): the button box comes from data/pc_textures.json
+            t = self._table_switch_images(pcname)
+            if t is not None:
+                img, alt = t
+                synthetic = True
         L = int(round(seglen))
         if img is not None and 0 < h <= 1024 and 0 < L <= 2048:
             W, H, rgb = img[0], img[1], img[2]
@@ -221,6 +282,8 @@ class Converter:
                 col, row = sd.xoff + cu, t0 + cd
                 key = (pcname, col % W, row % H)
                 cache = self.__dict__.setdefault("_art_cache", {})
+                if synthetic:
+                    cache[key] = None             # no art to match against
                 if key not in cache:
                     s1 = self._match_switch_art(img, col, row)
                     s2 = self._match_switch_art(alt, col, row)
@@ -247,6 +310,23 @@ class Converter:
             self._switch_stats["clamped"] += 1
         self._switch_stats["placed"] += 1
         zc = zc2
+        # Doom 64 only lets a player use a switch whose overlay centre is between its feet and
+        # 64 units up (P_CheckUseHeight; the checked point is exactly zc for all three kinds).
+        # PC Doom has no such test, so a button high on a tall lower wall could not be used.
+        # Pull the overlay into reach from the front floor while it stays on the wall.
+        lo, hi = fs.floorh + 8, fs.floorh + 56
+        if not lo <= zc <= hi:
+            if h <= 0:
+                wl, wh = lo, hi       # the part is not drawn at all (no upper/lower): place freely
+            else:
+                wl, wh = (zb + 16, zt - 16) if h >= 32 else ((zt + zb) // 2, (zt + zb) // 2)
+            z2 = min(max(min(max(zc, lo), hi), wl), wh)
+            if lo <= z2 <= hi:
+                zc = z2
+                self._switch_stats["reach"] += 1
+            else:
+                self._switch_stats["unreachable"] += 1
+                rep.warnings.append("switch %s cannot be placed within use height of the front floor" % pcname)
         if part == "mid":
             roff = zc + 16 - zb - 48
         elif part == "bottom":
@@ -441,20 +521,34 @@ class Converter:
                 out.top, out.bottom, out.mid = top, bot, mid
             m.lines.append(nl)
 
+        self.fix_partial_mids(m, lines, sides, rep)
         self.fix_one_sided_masks(m, macros, rep)
+        self.fix_low_sky(m, macros, rep, sky)
+        from .clearance import fix_vertical
+        raised = fix_vertical(m, macros)
+        if raised:
+            rep.fixes.append("%d low ceiling(s) raised by up to 8 units so the Doom 64 player (height 64) "
+                             "fits where the PC player (56) walks: %s" % (
+                                 len(raised), ", ".join("sector %d %d->%d (%s)" % r for r in raised)))
         self.fill_untextured(m, sides, macros, rep)
         self.fix_mid_pegging(m, macros, rep)
         sw = self._switch_stats
         if sw["placed"]:
             rep.fixes.append("%d switch overlay(s) placed on the PC button (%d from the SW1/SW2 art, %d clamped "
-                             "into the wall)%s" % (
-                                 sw["placed"], sw["button"], sw["clamped"],
+                             "into the wall, %d moved into use height)%s" % (
+                                 sw["placed"], sw["button"], sw["clamped"], sw["reach"],
                                  "; art matched: " + ", ".join(sorted(self._switch_art)) if self._switch_art else ""))
         if aligned:
             rep.fixes.append("re-aligned %d step/pit-edge riser(s) to show the Doom 64 trim (yoff 0, "
                              "lower unpegged)" % aligned)
         # teleport destinations: Doom 64 matches line tag against the destination thing's tid
         self.things(pc, m, rep, lines)
+        from .clearance import fix_props
+        props = fix_props(m)
+        if props:
+            rep.fixes.append("%d solid decoration(s) moved so the Doom 64 player (radius 19) fits past them where "
+                             "the PC player (16) did: %s" % (len(props), ", ".join(
+                                 "type %d (%d,%d)->(%d,%d)" % (tp, a[0], a[1], b[0], b[1]) for tp, a, b, _g in props)))
         self.fix_teleports(pc, m, rep)
         m.macros = macros
         m.lights = [Light(r, g, b, 255, 0) for (r, g, b), i in sorted(lights.items(), key=lambda kv: kv[1])]
@@ -685,6 +779,173 @@ class Converter:
         for mac in macros:
             tags.update(e[1] for e in mac if e[2] not in (202, 203, 204))
         return {i for i, x in enumerate(m.sectors) if x.tag and x.tag in tags}
+
+    def fix_partial_mids(self, m, lines, sides, rep):
+        """2-sided middle textures that cover only part of their opening.  PC Doom draws a 2-sided
+        middle once, without vertical tiling, so a 64-tall grate under the top of a 184-tall
+        arch is a band at the top and the rest of the arch is open.  Doom 64 tiles a masked middle
+        over the whole opening (R_WallPrep draws it from m_top to m_bottom), so the grate filled
+        the arch (LIMEWAR Slime Time).  On lines the player walks through (not ML_BLOCKING) a
+        middle whose PC image leaves more than 8 units of the opening uncovered is dropped.  On
+        blocking lines it is kept: a fence that fills the gap matches what the line does."""
+        dropped = 0
+        names = set()
+        for li, nl in enumerate(m.lines):
+            if not (nl.flags & N.ML_DRAWMASKED) or nl.flags & N.ML_BLOCKING:
+                continue
+            if nl.side0 < 0 or nl.side1 < 0:
+                continue
+            pl = lines[li]
+            a, b = m.sectors[m.sides[nl.side0].sector], m.sectors[m.sides[nl.side1].sector]
+            top, bot = min(a.ceilh, b.ceilh), max(a.floorh, b.floorh)
+            op = top - bot
+            if op <= 0:
+                continue
+            partial = []
+            for sn in (nl.side0, nl.side1):
+                if not m.sides[sn].mid:
+                    continue
+                sd = sides[sn]
+                H = self._pc_height(sd.mid)
+                if H is None:
+                    partial.append(False)
+                    continue
+                # PC: texture top at the lower ceiling (or floor + height when lower-unpegged) + yoff
+                t = (bot + H if pl.flags & N.ML_DONTPEGBOTTOM else top) + sd.yoff
+                cov = max(0, min(t, top) - max(t - H, bot))
+                partial.append(op - cov > 8)
+                if op - cov > 8:
+                    names.add(sd.mid.upper())
+            if partial and all(partial):
+                for sn in (nl.side0, nl.side1):
+                    m.sides[sn].mid = 0
+                nl.flags &= ~N.ML_DRAWMASKED
+                dropped += 1
+        if dropped:
+            rep.fixes.append("%d 2-sided middle texture(s) dropped that cover only part of a walk-through "
+                             "opening on PC (Doom 64 would tile them over the whole opening): %s" % (
+                                 dropped, ", ".join(sorted(names))))
+
+    def fix_low_sky(self, m, macros, rep, skynum=1):
+        """Sky below the horizon.  Doom 64 does not draw sky ceilings: the sky is a backdrop that
+        covers the view only down to about the horizon (R_RenderSkyPic / the cloud and fire
+        quads), and an upper wall is never drawn when the back ceiling is sky (R_WallPrep).  PC
+        maps use sky "hacks": a closed sky sector (floor = ceiling) as the top of a boundary wall,
+        or a sky void at the bottom of a pit, next to an area with a higher (sky) ceiling.  Seen
+        from that area, the skipped upper shows sky down to the low ceiling; when that ceiling is
+        below (or barely above) the viewer's eye, the sky is needed below the horizon, where Doom 64
+        has nothing to draw: hall-of-mirrors at the bottom of the sky (LIMEWAR Alive Complex,
+        Satan's Coney Island Disco Palace).
+        How far below the horizon the backdrop reaches depends on the sky (SKY_BAND_BELOW, in lines
+        of the 240-line view, horizon at 120): mountains 50 (the MOUNT* picture ends at line 170),
+        space 8 (SPACE ends at 128), clouds and fire 0 (their quads end at the horizon); the evil
+        and void skies fill the whole view and need nothing.  A gap edge at height Z seen from eye
+        height E at distance d is (E - Z) * 160 / d lines below the horizon (90-degree view, 160
+        units of projection), so every walkable sector within SKY_VIEW_RANGE asks for
+        Z >= E - band * d / 160 (+ SKY_EYE_MARGIN when the band is 0).  The viewer can be anywhere
+        nearby, not just next to the line: a tower floor at 448 sees the sky above a 480 boundary
+        from below (Satan's Coney Island).
+        Fix: such a low sky sector is raised to the highest of those heights (at most to the higher
+        neighbour's ceiling); its own walls rise that far and, when it was a void or wall top nobody
+        stood in, it takes the neighbour's light.  A sector that was impassable
+        (opening < 56) gets ML_BLOCKING on the lines that became passable, so a void stays a wall."""
+        sky = self.d64.sky_base
+        is_sky = lambda s: sky <= s.ceilpic < sky + 11
+        moving = self.moving_sectors(m, macros)
+        before = {}
+        for li, l in enumerate(m.lines):
+            if l.side0 >= 0 and l.side1 >= 0:
+                a, b = m.sectors[m.sides[l.side0].sector], m.sectors[m.sides[l.side1].sector]
+                before[li] = min(a.ceilh, b.ceilh) - max(a.floorh, b.floorh)
+        # bounding boxes of walkable sectors, for "who can see this line"
+        bb = {}
+        for l in m.lines:
+            for sn in (l.side0, l.side1):
+                if sn < 0:
+                    continue
+                si = m.sides[sn].sector
+                for v in (l.v1, l.v2):
+                    x, y = m.vx[v] / 65536.0, m.vy[v] / 65536.0
+                    b0 = bb.get(si)
+                    bb[si] = (x, y, x, y) if b0 is None else (min(b0[0], x), min(b0[1], y),
+                                                              max(b0[2], x), max(b0[3], y))
+        walk = [(si, b) for si, b in bb.items()
+                if m.sectors[si].ceilh - m.sectors[si].floorh >= 56 and si not in moving]
+
+        band = SKY_BAND_BELOW.get(skynum, 0)
+        if band is None:
+            return                        # this sky fills the whole view: nothing to fix
+        margin = SKY_EYE_MARGIN if band == 0 else 0
+
+        def eye_near(l):
+            """Lowest gap edge height that keeps the sky inside the backdrop for every nearby eye."""
+            x1, y1 = m.vx[l.v1] / 65536.0, m.vy[l.v1] / 65536.0
+            x2, y2 = m.vx[l.v2] / 65536.0, m.vy[l.v2] / 65536.0
+            R = SKY_VIEW_RANGE
+            e = None
+            for si, b in walk:
+                # distance from the line to the sector's bounding box (0 when they overlap)
+                dx = max(b[0] - max(x1, x2), min(x1, x2) - b[2], 0.0)
+                dy = max(b[1] - max(y1, y2), min(y1, y2) - b[3], 0.0)
+                d = (dx * dx + dy * dy) ** 0.5
+                if d > R:
+                    continue
+                z = m.sectors[si].floorh + VIEWHEIGHT - max(band - 4, 0) * d / 160.0 + margin
+                e = z if e is None else max(e, z)
+            return e
+        eyes = {}
+        raised = {}
+        donor = {}
+        for _ in range(8):
+            want = {}
+            for li, l in enumerate(m.lines):
+                if l.side0 < 0 or l.side1 < 0:
+                    continue
+                ia, ib = m.sides[l.side0].sector, m.sides[l.side1].sector
+                for fi, bi in ((ia, ib), (ib, ia)):
+                    f, b = m.sectors[fi], m.sectors[bi]
+                    if bi in moving or not is_sky(b) or b.ceilh >= f.ceilh:
+                        continue
+                    if f.ceilh - f.floorh < 56:
+                        continue                  # nobody stands in the front sector
+                    if li not in eyes:
+                        eyes[li] = eye_near(l)
+                    eye = max(f.floorh + VIEWHEIGHT + margin, eyes[li] if eyes[li] is not None else -32768)
+                    if b.ceilh >= eye:
+                        continue                  # the gap edge stays inside the sky backdrop
+                    # just high enough that the sky starts above every nearby eye (less wall, more
+                    # of the sky picture), never above the neighbour's ceiling
+                    need = -(-int(math.ceil(eye)) // 8) * 8
+                    want[bi] = max(want.get(bi, b.ceilh), min(f.ceilh, need))
+                    donor.setdefault(bi, fi)
+            if not want:
+                break
+            for bi, h in want.items():
+                raised.setdefault(bi, m.sectors[bi].ceilh)
+                m.sectors[bi].ceilh = h
+        if not raised:
+            return
+        # a sky hack sector nobody stood in (void, wall top) is usually unlit; its walls are now seen,
+        # so it takes the light of the area next to it
+        for bi, old in raised.items():
+            if old - m.sectors[bi].floorh < 56 and bi in donor:
+                m.sectors[bi].colors = list(m.sectors[donor[bi]].colors)
+        blocked = 0
+        for li, l in enumerate(m.lines):
+            if li not in before or before[li] >= 56 or l.flags & N.ML_BLOCKING:
+                continue
+            a, b = m.sides[l.side0].sector, m.sides[l.side1].sector
+            if a not in raised and b not in raised:
+                continue
+            sa, sb = m.sectors[a], m.sectors[b]
+            if min(sa.ceilh, sb.ceilh) - max(sa.floorh, sb.floorh) >= 56:
+                l.flags |= N.ML_BLOCKING
+                blocked += 1
+        rep.fixes.append("%d low sky sector(s) raised so the sky starts above every nearby eye and none shows below the "
+                         "horizon (Doom 64 has no sky there): %s; %d line(s) made blocking to keep them "
+                         "impassable" % (len(raised), ", ".join(
+                             "%d %d->%d" % (k, v, m.sectors[k].ceilh) for k, v in sorted(raised.items())),
+                             blocked))
 
     def fix_one_sided_masks(self, m, macros, rep):
         """A 2-sided middle texture on only one side.  GZDoom draws it from that side only; Doom 64

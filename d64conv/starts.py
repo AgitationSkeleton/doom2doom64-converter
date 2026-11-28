@@ -12,6 +12,11 @@ A spot is valid when it is inside a sector (BSP + leaf polygon), not damaging / 
 liquid, has >= 56 units floor-to-ceiling, is 16+ units clear of walls, ledges and solid
 things, and is reachable from P1 (sector graph through passable lines, doors, lifts and
 teleporters; locked doors only if nothing else works).  Placement is deterministic.
+Deathmatch starts must also lie in the map's main arena: the largest strongly connected area
+of the Doom 64 player's reachability graph (reach.py: step 24, height 64, drops one-way, doors,
+lifts, teleports), so a player can leave the spot and come back.  When the conservative graph
+(remotely triggered doors and bars closed, as with "DM Trigger Fixes" off) still has a large
+main area, starts are kept inside that one.  Nothing within 256 units of an exit line.
 Per-map hand fixes: data/start_overrides.json.
 """
 import json
@@ -325,7 +330,33 @@ def place_starts(m, d64=None, mapname=None, coop=True, dm=True, dm_min=4, dm_max
 
     # ---------------- deathmatch
     if dm:
+        from .reach import Reach, _line_actions
+        R = Reach(m)
+        RS = Reach(m, strict=True)
+        main = R.main_cells()
+        smain = RS.main_cells()
+        smain = smain & main
+        rep["main_area_cells"] = len(main)
+        rep["strict_main_cells"] = len(smain)
+        exits = []
+        for act, tag, li in _line_actions(m):
+            if act in (52, 124):
+                l = m.lines[li]
+                exits.append((info.xs[l.v1], info.ys[l.v1], info.xs[l.v2], info.ys[l.v2]))
+
+        def arena_ok(x, y):
+            k = R.cell_of(x, y)
+            if k is None or k not in main:
+                return False
+            return all(dist_point_segment(x, y, *e) >= 256 for e in exits)
+
+        def strict_ok(x, y):
+            ks = RS.cell_of(x, y)
+            return ks is not None and ks in smain
         have = existing[11]
+        for t in have:
+            if not arena_ok(t.x, t.y):
+                rep["notes"].append("existing deathmatch start (%d,%d) is outside the main area" % (t.x, t.y))
         area = 0.0
         for i, p in enumerate(info.polys):
             if len(p) >= 3 and info.secof[i] in reach_locked:
@@ -341,8 +372,6 @@ def place_starts(m, d64=None, mapname=None, coop=True, dm=True, dm_min=4, dm_max
                 if len(p) < 3:
                     continue
                 sec = info.secof[i]
-                if sec not in reach_locked:
-                    continue
                 ar = abs(polygon_area(p))
                 if ar < 48 * 48:
                     continue
@@ -355,21 +384,21 @@ def place_starts(m, d64=None, mapname=None, coop=True, dm=True, dm_min=4, dm_max
                 for (x, y) in pts:
                     x, y = int(round(x)), int(round(y))
                     ok, _s = info.spot_ok(x, y, m.things)
-                    if not ok:
+                    if not ok or not arena_ok(x, y):
                         continue
                     wc = info.wall_clearance(x, y)
                     if wc < RADIUS + 16:
                         continue
                     wd = min((math.hypot(x - t.x, y - t.y) for t in weapons), default=9999)
                     locked = sec not in reach
-                    cands.append((x, y, sec, wc, wd, locked))
+                    cands.append((x, y, sec, wc, wd, locked, strict_ok(x, y)))
             cands.sort(key=lambda c: (c[0], c[1]))
             chosen = [(t.x, t.y) for t in have] + [(p1.x, p1.y)]
             added = 0
             for spacing in (max(384, STATS["dm_spacing"] * 0.6), 256, 160, 96):
                 while len(have) + added < target:
                     best = None
-                    for (x, y, s, wc, wd, locked) in cands:
+                    for (x, y, s, wc, wd, locked, strict) in cands:
                         md = min(math.hypot(x - a, y - b) for a, b in chosen)
                         if md < spacing:
                             continue
@@ -378,6 +407,8 @@ def place_starts(m, d64=None, mapname=None, coop=True, dm=True, dm_min=4, dm_max
                             score += 120
                         if locked:
                             score -= 600
+                        if not strict:
+                            score -= 800     # depends on a remotely triggered door / bar being open
                         if m.sectors[s].flags & N.MS_LIQUIDFLOOR:
                             score -= 300
                         if best is None or score > best[0]:

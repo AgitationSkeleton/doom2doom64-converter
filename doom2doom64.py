@@ -7,6 +7,7 @@
   python doom2doom64.py build    --d64 DOOM64.WAD --iwad DOOM2.WAD [--pwad my.wad] [--maps ...]
                                  [--first 1] --out NEW_DOOM64.WAD
   python doom2doom64.py validate --wad NEW_DOOM64.WAD [--d64 DOOM64.WAD] [--maps MAP01,...]
+  python doom2doom64.py clearance --wad NEW_DOOM64.WAD [--maps MAP01,...]
   python doom2doom64.py list     --iwad DOOM2.WAD [--pwad my.wad]
 
 The DOOM64.WAD comes from your own ROM (extract).  Doom/Doom II data comes from your own IWAD and
@@ -106,6 +107,22 @@ def cmd_validate(a):
     return 1 if bad else 0
 
 
+def cmd_clearance(a):
+    from d64conv.clearance import check
+    w = Wad.load(a.wad, n64=True)
+    names = maps_arg(a) or [l.name for l in w.lumps if l.name.startswith("MAP") and l.name[3:].isdigit()]
+    total = 0
+    for nm in names:
+        t = time.time()
+        m = N64Map.from_lump(w.get(nm), nm)
+        found = check(m)
+        total += len(found)
+        print("%s: %d finding(s) (%.1fs)" % (nm, len(found), time.time() - t))
+        for f in found:
+            print("   %-8s at (%d,%d): %s" % (f["kind"], f["where"][0], f["where"][1], f["detail"]))
+    return 1 if total and a.strict else 0
+
+
 def cmd_list(a):
     wads = api.load_sources(sources(a))
     src = api.source_maps(wads)
@@ -157,6 +174,12 @@ def main(argv=None):
     v.add_argument("--d64", help="original DOOM64.WAD (texture count); default: read from --wad")
     v.add_argument("--maps")
     v.set_defaults(fn=cmd_validate)
+
+    k = sub.add_parser("clearance", help="places the PC player reaches that the bigger Doom 64 player cannot")
+    k.add_argument("--wad", required=True)
+    k.add_argument("--maps")
+    k.add_argument("--strict", action="store_true", help="exit 1 when anything is found")
+    k.set_defaults(fn=cmd_clearance)
 
     li = sub.add_parser("list", help="list the maps in the source WADs")
     li.add_argument("--iwad")

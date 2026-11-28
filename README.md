@@ -44,7 +44,8 @@ textures, so custom textures can be matched by image).
 | `list --iwad I [--pwad P ...]` | Lists the maps in the source WADs (and MAPINFO names if any). |
 | `convert --d64 W --iwad I [--pwad P] --out DIR` | Writes `MAPnn.lmp` (compressed lumps), `report.json` and, with `--preview`, top-down PNGs. |
 | `build --d64 W --iwad I [--pwad P] --out NEW.WAD` | Writes a copy of `DOOM64.WAD` with the maps replacing (or added after) the existing `MAPnn`. |
-| `validate --wad NEW.WAD` | Structural and engine-limit checks of every `MAPnn` in an N64 WAD, including the player start fit check. |
+| `validate --wad NEW.WAD` | Structural and engine-limit checks of every `MAPnn` in an N64 WAD, including the player start fit check (and a warning for deathmatch starts outside the map's main arena). |
+| `clearance --wad NEW.WAD [--maps ...]` | Lists places the PC player reaches that the bigger Doom 64 player cannot (see "Player size"). |
 
 Options for `convert` / `build`:
 
@@ -118,11 +119,28 @@ Fixes after the line pass:
   the source art (no `--iwad` palette, or no SW1/SW2 pair) the Doom 64 default height is kept, clamped
   into the wall. When the button is itself Doom 64 switch art (a PWAD that reuses it), the matching
   A/B pair replaces the table pick; both states must match.
+  Doom 64 also refuses a switch whose overlay centre is not between the player's feet and 64 units up
+  (`P_CheckUseHeight`; PC Doom has no such test), so the overlay is pulled into 8-56 units above the
+  front floor while it stays on the wall part. A button high on a tall lower wall was unusable before.
 - **Upper-unpegged middles.** PC Doom ignores `ML_DONTPEGTOP` on middle textures. Doom 64 does not:
   it anchors such a middle to absolute height 0 (texture row = rowoffset - z), so the art shifts by
   the ceiling height. The flag is cleared on one-sided lines and on 2-sided lines with no upper part.
   Where an upper part needs the flag, a side whose middle is its only part gets the row offset that
   puts the same row at the lower ceiling.
+- **Partial 2-sided middles.** PC Doom draws a 2-sided middle once, without vertical tiling: a 64-tall
+  grate under the top of a tall arch is a band and the rest of the arch is open. Doom 64 tiles a masked
+  middle over the whole opening, so the grate filled the arch although you walk through it. On lines
+  without `ML_BLOCKING`, a middle whose PC image leaves more than 8 units of the opening uncovered is
+  dropped (blocking fences keep theirs). Doom II MAP10 has four (BRNSMAL2).
+- **Sky below the horizon.** Doom 64 does not draw sky ceilings: the sky is a backdrop that reaches only
+  a little below the horizon (mountains about 50 lines of 240, space 8, clouds and fire 0; the evil and
+  void skies fill the view), and an upper wall is never drawn when the back ceiling is sky. PC sky hacks
+  (a closed sky sector as the top of a boundary wall, a sky void in a pit, a low sky courtyard next to a
+  taller one) can need the sky below that, where Doom 64 draws nothing: hall-of-mirrors at the bottom
+  of the sky. A gap edge at height Z seen from eye height E at distance d is (E - Z) * 160 / d lines
+  below the horizon; every walkable sector within 2048 units is checked, and the low sky sector is
+  raised just enough (at most to its neighbour's ceiling). A void or wall top nobody stood in takes the
+  neighbour's light, and lines that were impassable get `ML_BLOCKING`, so a void stays a wall.
 
 ### Lighting
 
@@ -154,6 +172,29 @@ scripts are applied per tag.
   guy, SS → zombieman, arch-vile → baron, revenant → hell knight, spider mastermind → cyberdemon.
 - Decorations map to Doom 64 props; barrels → 1001. Keen and the boss brain/shooter/target are dropped.
 - Coop/deathmatch starts are dropped unless `--keep-mp-starts` (see above).
+
+### Player size
+
+The Doom 64 player is radius 19 and height 64; the PC player 16 and 56 (use range 70 vs 64).
+- A sector 56-63 units tall that a PC player walks into, or a 2-sided walkable opening 56-63 tall, has
+  its (lower) ceiling raised to 64 (never more than 8 units, never on moving sectors). Example: E1M4,
+  E2M3, E4M9 and Doom II MAP02/MAP14 have rows of 56-unit window and alcove sectors.
+- A solid decoration that leaves a 32-37 unit gap to a wall or ledge (the PC player passes, the Doom 64
+  player does not) is moved straight away until the gap is 39, if it stays in its sector and narrows no
+  other gap.
+- `clearance` flood-fills each converted map on an 8-unit grid with both hulls (engine collision
+  rules, doors open, lifts spanning their range, teleports) and lists passages that cut an area the PC
+  player walks into parts the Doom 64 player cannot get between any other way, and use lines the PC
+  player can use but the Doom 64 player cannot. Narrow gaps between walls are reported, not changed.
+
+### Deathmatch starts and the main arena
+
+`reach.py` builds a directed graph of where the Doom 64 player can go: 8-unit cells where the player
+box fits, 24-unit steps, 64-unit openings, drops one-way, doors open, lifts spanning their range,
+teleport lines one-way. The main arena is the largest strongly connected part. With `--add-mp-starts`,
+added deathmatch starts must lie in it, 256+ units from any exit line (spots that do not depend on
+remotely triggered doors score higher); `validate` warns about any deathmatch start
+outside it, including the source map's own (those are kept as the author placed them).
 
 ### Player starts that do not fit
 
@@ -220,9 +261,9 @@ player starts that were added (`starts_added`) or moved/dropped because they did
 - A switch overlay is always centred on its line (Doom 64 has no horizontal switch offset), so a
   button off-centre on a long line moves to the middle.
 - REJECT is all-visible. The visibility estimate is a heuristic.
-- The start fit check covers what is there at spawn: geometry, closed doors and solid props. It does
-  not check that the start is somewhere useful (a moved start can still face a wall), and a door or
-  lift that later closes on the start is not considered.
+- The start fit check covers what is there at spawn: geometry, closed doors and solid props. A door or
+  lift that later closes on the start is not considered. The main-arena graph approximates movers (doors
+  open, lifts span their neighbours' floors) and treats any 30-37 unit gap as passable.
 - Light-change specials, donut, raise-ceiling-to-highest, slopes, 3D floors and complex scripts are dropped.
 
 ## Files
