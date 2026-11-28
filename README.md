@@ -15,9 +15,10 @@ colours, line specials and things.
 `DOOM2.WAD`, and any PWADs. Texture art, palettes and statistics about the original Doom 64 maps are
 read from your files at run time and cached next to them.
 
-![Doom II MAP15: PC vs Doom 64](showcase/img/doom2_map15.png)
+![Doom E1M1, isometric: PC original vs converted Doom 64 map](showcase/img/iso/doom_e1m1.jpg)
 
-More comparisons: [showcase/README.md](showcase/README.md).
+More comparisons (isometric renders of Doom, Doom II and LIMEWAR levels, and in-engine screenshots):
+[showcase/README.md](showcase/README.md).
 
 ## Quick start
 
@@ -199,7 +200,7 @@ d64conv/                library (api.py: convert_maps / build_wad)
 data/texture_map.json   Doom / Doom II -> Doom 64 texture names (names only)
 data/doom64_doomednums.json   thing types the Doom 64 engine knows (from DOOM64-RE doominfo.c)
 data/start_stats.json   statistics of Doom / Doom II player starts (used by --add-mp-starts)
-showcase/               comparison screenshots and the tools that made them
+showcase/               comparison images (isometric renders, screenshots) and the screenshot tools
 ```
 
 ## Licence and credits
