@@ -179,6 +179,9 @@ The Doom 64 player is radius 19 and height 64; the PC player 16 and 56 (use rang
 - A sector 56-63 units tall that a PC player walks into, or a 2-sided walkable opening 56-63 tall, has
   its (lower) ceiling raised to 64 (never more than 8 units, never on moving sectors). Example: E1M4,
   E2M3, E4M9 and Doom II MAP02/MAP14 have rows of 56-unit window and alcove sectors.
+- A door opens to the lowest surrounding ceiling - 4, so a walk-in door between sectors 60-67 units
+  above its floor opens to only 56-63. The surrounding ceilings that limit it are raised (up to 8 units,
+  never on moving sectors) so the door opens to 64.
 - A solid decoration that leaves a 32-37 unit gap to a wall or ledge (the PC player passes, the Doom 64
   player does not) is moved straight away until the gap is 39, if it stays in its sector and narrows no
   other gap.

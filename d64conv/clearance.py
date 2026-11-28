@@ -15,7 +15,9 @@ Two parts:
   raises the ceiling of a low sector, or of the lower side of a low two-sided opening, so that
   every opening a PC player walks through (>= 56 tall, floor step <= 24, not ML_BLOCKING) is
   >= 64 tall.  Moving sectors (doors, lifts, crushers) are left alone: their heights change at run
-  time.  A raise never exceeds 8 units, so the look barely changes.
+  time.  A raise never exceeds 8 units, so the look barely changes.  Doors open to the lowest
+  surrounding ceiling - 4, so for a walk-in door that would open to only 56-63 units, the
+  surrounding (non-moving) ceilings that limit it are raised until it opens to 64.
 
 * check(m) - report.  Flood-fills the map on an 8-unit grid with both hulls (the collision test
   is SpawnChecker's, i.e. the engine's PM_CheckPosition rules), and lists
@@ -57,6 +59,32 @@ def moving_sectors(m, macros=None):
     return out
 
 
+DOOR_SPECIALS = {1, 2, 3, 4, 16, 26, 27, 28, 31, 32, 33, 34, 108, 109, 110, 117, 118}
+
+
+def door_sectors(m, macros=None):
+    """Sectors whose ceiling opens like a door (to the lowest surrounding ceiling - 4): back sectors
+    of manual doors and the tagged targets of door specials, macros included."""
+    macros = m.macros if macros is None else macros
+    tags, out = set(), set()
+    for l in m.lines:
+        sp = l.special & 0x1FF
+        if not sp:
+            continue
+        if sp >= 256:
+            k = sp - 256
+            if macros and k < len(macros):
+                tags.update(e[1] for e in macros[k][:-1] if (e[2] & 0xFF) in DOOR_SPECIALS and e[1])
+            continue
+        if sp in MANUAL_DOORS and not l.tag:
+            if l.side1 >= 0:
+                out.add(m.sides[l.side1].sector)
+        elif sp in DOOR_SPECIALS and l.tag:
+            tags.add(l.tag)
+    out.update(i for i, s in enumerate(m.sectors) if s.tag and s.tag in tags)
+    return out
+
+
 def _neighbours(m):
     nb = {}
     for i, l in enumerate(m.lines):
@@ -75,6 +103,7 @@ def fix_vertical(m, macros=None, sky_base=None):
     moving = moving_sectors(m, macros)
     nb = _neighbours(m)
     done = []
+    doors = door_sectors(m, macros)
 
     def walkable(s):
         return s.ceilh - s.floorh >= PC_HEIGHT
@@ -118,6 +147,29 @@ def fix_vertical(m, macros=None, sky_base=None):
                 continue
             done.append((lo_i, lo.ceilh, lo.ceilh + need, "opening %d units tall at line %d" % (op, li)))
             lo.ceilh += need
+            changed = True
+        # 3. doors: they open to the lowest surrounding ceiling - 4 (EV_DoDoor), so a door between
+        #    sectors 60-67 units above its floor opens to 56-63 (the PC player passes, the Doom 64
+        #    player does not).  Raise those surrounding ceilings so the door opens to 64.
+        for di in doors:
+            d = m.sectors[di]
+            ns = {o for _, o in nb.get(di, ())}
+            if not ns:
+                continue
+            top = max(d.ceilh, min(m.sectors[o].ceilh for o in ns) - 4)
+            op = top - d.floorh
+            if not (PC_HEIGHT <= op < D64_HEIGHT):
+                continue
+            if not any(abs(m.sectors[o].floorh - d.floorh) <= MAXSTEP for o in ns):
+                continue                      # a door you cannot walk into (a raised niche, a window)
+            want = d.floorh + D64_HEIGHT + 4
+            low = [o for o in ns if m.sectors[o].ceilh < want]
+            if any(o in moving or want - m.sectors[o].ceilh > MAX_RAISE for o in low):
+                continue
+            for o in low:
+                t = m.sectors[o]
+                done.append((o, t.ceilh, want, "door sector %d opened only %d units tall" % (di, op)))
+                t.ceilh = want
             changed = True
         if not changed:
             break
