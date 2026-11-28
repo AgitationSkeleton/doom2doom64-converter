@@ -33,6 +33,13 @@ MASKED_D64 = ["C88", "C500", "C97", "C98"]
 DART_Z = 32
 
 
+def _norm_block(block):
+    """2-D block of RGB tuples -> same, divided by the block's mean channel value."""
+    tot = sum(c for row in block for px in row for c in px)
+    mean = tot / max(1, 3 * sum(len(row) for row in block)) + 1e-6
+    return [[(px[0] / mean, px[1] / mean, px[2] / mean) for px in row] for row in block]
+
+
 def light_to_level(l):
     """PC sector light (0-255) -> Doom 64 colour level.  Calibrated against the original
     maps, whose sector colours sit mostly between 15 and 100 (median ~50)."""
@@ -94,9 +101,210 @@ class Converter:
         except KeyError:
             return self.d64.tex("SWXCA")
 
+    # ------------------------------------------------------------------ switches
+    # Mean brightness-normalised colour difference (0 = identical) under which a PC switch button is
+    # taken to be that Doom 64 switch art.  Re-imported copies of the D64 art (in PWADs) score 0.07-0.22;
+    # unrelated switches score 0.3 and up (no Doom / Doom II switch matches).
+    SWITCH_ART_MAX = 0.26
+
+    def _pc_image(self, name):
+        cache = self.__dict__.setdefault("_pc_images", {})
+        if name not in cache:
+            img = None
+            src = getattr(self.tm, "source", None)
+            if src is not None and name:
+                try:
+                    img = src.texture_image(name)
+                except Exception:
+                    img = None
+            cache[name] = img
+        return cache[name]
+
+    def _swx_arrays(self):
+        """Doom 64 switch textures as brightness-normalised 32x32 RGB arrays, by texture index."""
+        if getattr(self, "_swx_cache", None) is None:
+            self._swx_cache = {}
+            for i, n in enumerate(self.d64.textures):
+                if not self.d64.is_switch(i):
+                    continue
+                try:
+                    w, h, rgb = self.d64.texture_image(n)
+                except Exception:
+                    continue
+                if w >= 32 and h >= 32:
+                    self._swx_cache[i] = _norm_block([[rgb[y * w + x] for x in range(32)] for y in range(32)])
+        return self._swx_cache
+
+    def _match_switch_art(self, img, col, row):
+        """Score every Doom 64 switch against the 32x32 button of a PC texture centred at (col, row),
+        allowing +-4 pixels of slack.  Returns {texture index: score}."""
+        W, H, rgb = img[0], img[1], img[2]
+        crop = _norm_block([[rgb[((row + y) % H) * W + (col + x) % W] for x in range(-20, 20)]
+                            for y in range(-20, 20)])
+        out = {}
+        for idx, ref in self._swx_arrays().items():
+            best = 1e9
+            for oy in range(9):
+                for ox in range(9):
+                    s = 0.0
+                    for y in range(0, 32, 2):
+                        pr, rr = crop[oy + y], ref[y]
+                        for x in range(0, 32, 2):
+                            p, q = pr[ox + x], rr[x]
+                            s += abs(p[0] - q[0]) + abs(p[1] - q[1]) + abs(p[2] - q[2])
+                    best = min(best, s)
+            out[idx] = best / (16 * 16 * 3)
+        return out
+
+    def place_switch(self, pc, l, sd, other_sd, part, pcname, seglen, swidx, rep):
+        """Row offset (and Doom 64 switch art) for a switch converted from a PC switch texture.
+
+        Doom 64 does not draw the switch from the wall texture: it draws a separate 32x32 SWX*
+        overlay centred on the line, whose height comes from the side's row offset
+        (R_WallPrep: one-sided top = floor + rowoffset + 48; lower top = back floor + rowoffset - 16;
+        upper top = back ceiling + rowoffset + 48).  The PC wall shows its button wherever the texture
+        and offsets put it; with row offset 0 the overlay sat 16-48 units above the floor regardless,
+        e.g. 47 units above the PC button on the lift switch near the Doom II MAP01 start, or half out
+        of a 32-tall switch alcove.
+        The button is found as the pixels that differ between SW1xxx and SW2xxx inside the part of the
+        texture the wall shows; the overlay is centred on it, and always kept inside the wall part.
+        When that button is the very art of a Doom 64 switch (a PWAD re-using D64 art), that switch
+        is used instead of the table pick."""
+        fs = pc.sectors[sd.sector]
+        bs = pc.sectors[other_sd.sector] if other_sd is not None else None
+        if part == "mid":
+            zt, zb = fs.ceilh, fs.floorh
+        elif part == "bottom":
+            zt, zb = bs.floorh, fs.floorh
+        else:
+            zt, zb = fs.ceilh, bs.ceilh
+        h = zt - zb
+        zc = None
+        img = self._pc_image(pcname)
+        alt = None
+        if pcname[:3] in ("SW1", "SW2"):
+            alt = self._pc_image(pcname[:2] + ("2" if pcname[2] == "1" else "1") + pcname[3:])
+        L = int(round(seglen))
+        if img is not None and 0 < h <= 1024 and 0 < L <= 2048:
+            W, H, rgb = img[0], img[1], img[2]
+            # texture row shown at the top of the wall part (PC pegging rules)
+            if part == "mid":
+                t0 = (H + sd.yoff - h) if l.flags & N.ML_DONTPEGBOTTOM else sd.yoff
+            elif part == "bottom":
+                t0 = (fs.ceilh - bs.floorh + sd.yoff) if l.flags & N.ML_DONTPEGBOTTOM else sd.yoff
+            else:
+                t0 = sd.yoff if l.flags & N.ML_DONTPEGTOP else (H + sd.yoff - h)
+            box = None
+            if alt is not None and alt[0] == W and alt[1] == H:
+                rgb2 = alt[2]
+                u0 = u1 = d0 = d1 = None
+                for dz in range(h):
+                    r = ((t0 + dz) % H) * W
+                    for u in range(L):
+                        i = r + (sd.xoff + u) % W
+                        a, b = rgb[i], rgb2[i]
+                        if abs(a[0] - b[0]) + abs(a[1] - b[1]) + abs(a[2] - b[2]) > 48:
+                            if u0 is None:
+                                u0 = u1 = u
+                                d0 = d1 = dz
+                            else:
+                                u0, u1, d0, d1 = min(u0, u), max(u1, u), min(d0, dz), max(d1, dz)
+                if u0 is not None:
+                    box = (u0, u1, d0, d1)
+            if box is not None:
+                self._switch_stats["button"] += 1
+                uc, dc = (box[0] + box[1] + 1) // 2, (box[2] + box[3] + 1) // 2
+                zc = zt - dc
+                # the 32x32 art around the button, kept inside the shown window when it is big enough
+                cu = min(max(uc, 16), L - 16) if L >= 32 else uc
+                cd = min(max(dc, 16), h - 16) if h >= 32 else dc
+                col, row = sd.xoff + cu, t0 + cd
+                key = (pcname, col % W, row % H)
+                cache = self.__dict__.setdefault("_art_cache", {})
+                if key not in cache:
+                    s1 = self._match_switch_art(img, col, row)
+                    s2 = self._match_switch_art(alt, col, row)
+                    first = self.d64.firstswx
+                    # an A/B pair must fit both states: SW1 -> this texture, SW2 -> its partner
+                    pair = {i: s1[i] + s2.get(((i - first) ^ 1) + first, 9) for i in s1}
+                    best = min(pair, key=pair.get) if pair else None
+                    pick = None
+                    if best is not None and s1[best] <= self.SWITCH_ART_MAX:
+                        rivals = [v for i, v in pair.items() if (i - first) >> 1 != (best - first) >> 1]
+                        if not rivals or min(rivals) >= 1.3 * pair[best]:
+                            pick = best
+                    cache[key] = pick
+                if cache[key] is not None and cache[key] != swidx:
+                    self._switch_art.add("%s->%s" % (pcname, self.d64.textures[cache[key]]))
+                    swidx = cache[key]
+        if zc is None:
+            zc = {"mid": zb + 32, "bottom": zt - 32, "top": zb + 32}[part]    # Doom 64's own default
+        if h >= 32:
+            zc2 = min(max(zc, zb + 16), zt - 16)
+        else:
+            zc2 = (zt + zb) // 2
+        if zc2 != zc:
+            self._switch_stats["clamped"] += 1
+        self._switch_stats["placed"] += 1
+        zc = zc2
+        if part == "mid":
+            roff = zc + 16 - zb - 48
+        elif part == "bottom":
+            roff = zc + 32 - zt
+        else:
+            roff = zc + 16 - zb - 48
+        return swidx, int(roff)
+
+    def fix_mid_pegging(self, m, macros, rep):
+        """Middle textures on upper-unpegged lines.  PC Doom ignores ML_DONTPEGTOP for middles (they
+        hang from the ceiling, or from the lower ceiling for 2-sided ones).  Doom 64 does not:
+        R_WallPrep anchors such a middle to absolute height 0 (texture row = rowoffset - z), so it
+        shifts by the ceiling height (e.g. the BIGBRIK1 walls of Doom II MAP05, ceiling 216).
+        One-sided lines have no upper part, so the flag is cleared.  On 2-sided lines it is cleared
+        when no upper part is drawn; otherwise each side whose middle is its only part gets the
+        row offset that puts the same texture row at the lower ceiling."""
+        moving = self.moving_sectors(m, macros)
+        sky = self.d64.sky_base
+        fixed = 0
+        for l in m.lines:
+            if (l.flags & (N.ML_DONTPEGTOP | N.ML_DONTPEGBOTTOM)) != N.ML_DONTPEGTOP:
+                continue
+            if l.flags & (N.ML_SWITCHX02 | N.ML_SWITCHX04 | N.ML_SWITCHX08):
+                continue
+            if l.side1 < 0:
+                if l.side0 >= 0 and m.sides[l.side0].mid:
+                    l.flags &= ~N.ML_DONTPEGTOP
+                    fixed += 1
+                continue
+            if not (l.flags & N.ML_DRAWMASKED):
+                continue
+            a, b = m.sides[l.side0], m.sides[l.side1]
+            if not (a.mid or b.mid):
+                continue
+            sa, sb = m.sectors[a.sector], m.sectors[b.sector]
+            if a.sector in moving or b.sector in moving:
+                continue
+            upper = lambda f, k: k.ceilh < f.ceilh and not sky <= k.ceilpic < sky + 11   # R_WallPrep
+            up_a, up_b = upper(sa, sb), upper(sb, sa)
+            if not up_a and not up_b:
+                l.flags &= ~N.ML_DONTPEGTOP
+                fixed += 1
+                continue
+            anchor = min(sa.ceilh, sb.ceilh)
+            for s, f, k, up in ((a, sa, sb, up_a), (b, sb, sa, up_b)):
+                if s.mid and not up and k.floorh <= f.floorh:
+                    s.yoff = (s.yoff + anchor) % 128
+                    fixed += 1
+        if fixed:
+            rep.fixes.append("%d upper-unpegged middle texture(s) re-anchored to the ceiling as in PC Doom "
+                             "(Doom 64 pins them to height 0)" % fixed)
+
     # ------------------------------------------------------------------ main
     def convert(self, pc, mapnum, sky, music=None, lumpname=None):
         rep = Report()
+        from collections import Counter
+        self._switch_stats = Counter()
+        self._switch_art = set()
         m = N64Map(lumpname or "MAP%02d" % mapnum)
         verts = [list(v) for v in pc.verts]
         lines = pc.lines
@@ -205,29 +413,43 @@ class Converter:
                         nl.flags &= ~N.ML_DONTPEGBOTTOM
                 is_exit = (special & 0xFF) in (52, 124)
                 if not back:
+                    # Doom 64 draws the switch as a separate 32x32 overlay centred on the line, at a
+                    # height set by the side's row offset; place_switch puts it where the PC button is
+                    other_sd = sides[l.side1] if two else None
+                    seglen = math.hypot(verts[l.v2][0] - verts[l.v1][0], verts[l.v2][1] - verts[l.v1][1])
                     if not two and minfo.get("switch"):
-                        out.top = self.switch_index(minfo, sd.mid, is_exit)
+                        out.top, out.yoff = self.place_switch(
+                            pc, l, sd, other_sd, "mid", sd.mid, seglen,
+                            self.switch_index(minfo, sd.mid, is_exit), rep)
                         out.mid, out.bottom = mid, bot
                         nl.flags |= SWITCH_BITS_ONESIDED
-                        out.yoff = 0
                         continue
                     if two and binfo.get("switch"):
                         out.top, out.bottom = top, bot
-                        out.mid = self.switch_index(binfo, sd.bottom, is_exit)
+                        out.mid, out.yoff = self.place_switch(
+                            pc, l, sd, other_sd, "bottom", sd.bottom, seglen,
+                            self.switch_index(binfo, sd.bottom, is_exit), rep)
                         nl.flags = (nl.flags | SWITCH_BITS_LOWER) & ~N.ML_DRAWMASKED
-                        out.yoff = 0
                         continue
                     if two and tinfo.get("switch"):
                         out.top, out.bottom = top, bot
-                        out.mid = self.switch_index(tinfo, sd.top, is_exit)
+                        out.mid, out.yoff = self.place_switch(
+                            pc, l, sd, other_sd, "top", sd.top, seglen,
+                            self.switch_index(tinfo, sd.top, is_exit), rep)
                         nl.flags = (nl.flags | SWITCH_BITS_UPPER) & ~N.ML_DRAWMASKED
-                        out.yoff = 0
                         continue
                 out.top, out.bottom, out.mid = top, bot, mid
             m.lines.append(nl)
 
         self.fix_one_sided_masks(m, macros, rep)
         self.fill_untextured(m, sides, macros, rep)
+        self.fix_mid_pegging(m, macros, rep)
+        sw = self._switch_stats
+        if sw["placed"]:
+            rep.fixes.append("%d switch overlay(s) placed on the PC button (%d from the SW1/SW2 art, %d clamped "
+                             "into the wall)%s" % (
+                                 sw["placed"], sw["button"], sw["clamped"],
+                                 "; art matched: " + ", ".join(sorted(self._switch_art)) if self._switch_art else ""))
         if aligned:
             rep.fixes.append("re-aligned %d step/pit-edge riser(s) to show the Doom 64 trim (yoff 0, "
                              "lower unpegged)" % aligned)

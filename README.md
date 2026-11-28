@@ -107,6 +107,21 @@ Fixes after the line pass:
 - **Empty (`-`) parts Doom 64 would draw** (one-sided middles, uppers below a lower non-sky ceiling,
   lowers, and parts next to moving sectors) are filled from the side's own parts, else the sector's
   most used wall, else its neighbours'.
+- **Switch height.** Doom 64 does not draw a switch from the wall texture: it draws a separate 32x32
+  `SWX*` overlay centred on the line, at a height set by the side's row offset (`R_WallPrep`:
+  one-sided top = floor + rowoffset + 48, lower top = back floor + rowoffset - 16, upper top = back
+  ceiling + rowoffset + 48). With row offset 0 the overlay would sit 16-48 units above the floor
+  wherever the PC button was, and stick out of short switch alcoves. The converter finds the PC button
+  as the pixels that differ between `SW1xxx` and `SW2xxx` inside the part of the texture the wall
+  shows (PC pegging and offsets), centres the overlay on it and keeps it inside the wall part. Without
+  the source art (no `--iwad` palette, or no SW1/SW2 pair) the Doom 64 default height is kept, clamped
+  into the wall. When the button is itself Doom 64 switch art (a PWAD that reuses it), the matching
+  A/B pair replaces the table pick; both states must match.
+- **Upper-unpegged middles.** PC Doom ignores `ML_DONTPEGTOP` on middle textures. Doom 64 does not:
+  it anchors such a middle to absolute height 0 (texture row = rowoffset - z), so the art shifts by
+  the ceiling height. The flag is cleared on one-sided lines and on 2-sided lines with no upper part.
+  Where an upper part needs the flag, a side whose middle is its only part gets the row offset that
+  puts the same row at the lower ceiling.
 
 ### Lighting
 
@@ -168,7 +183,11 @@ dropped things and specials, approximations, and textures that were guessed by i
 
 - Doom 64 renders differently (coloured light, filtered textures, no sector light diminishing), so
   converted maps look like Doom 64 maps, not like the PC originals.
-- Texture vertical alignment can be off: PC textures are often 128 tall, Doom 64's 64.
+- Texture vertical alignment can be off where a PC texture is replaced by Doom 64 art of another size
+  (PC textures are often 128 tall, Doom 64's 64). Pegging is kept, except for the Doom 64 differences
+  above (switch height, upper-unpegged middles).
+- A switch overlay is always centred on its line (Doom 64 has no horizontal switch offset), so a
+  button off-centre on a long line moves to the middle.
 - REJECT is all-visible. The visibility estimate is a heuristic.
 - Light-change specials, donut, raise-ceiling-to-highest, slopes, 3D floors and complex scripts are dropped.
 
