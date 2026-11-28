@@ -15,7 +15,7 @@ def main():
     im.paste(b, (648, 28))
     d = ImageDraw.Draw(im)
     d.text((6, 8), "%s - PC original (vanilla renderer)" % title, fill=(255, 220, 120))
-    d.text((654, 8), "%s - converted, Doom 64 (N64, emulated)" % title, fill=(255, 220, 120))
+    d.text((654, 8), "%s - converted, Doom 64 (N64, emulated, Brightness 100)" % title, fill=(255, 220, 120))
     im.save(out, optimize=True)
 
 
